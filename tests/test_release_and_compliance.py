@@ -17,7 +17,14 @@ class TestReleaseAuditAndCompliance(unittest.TestCase):
         self.assertEqual(errors, [], f"Release audit failures: {errors}")
 
     def test_ci_workflow_and_requirements_present(self):
-        self.assertTrue((ROOT / ".github" / "workflows" / "ci.yml").is_file())
+        ci_path = ROOT / ".github" / "workflows" / "ci.yml"
+        self.assertTrue(ci_path.is_file())
+        ci_text = ci_path.read_text(encoding="utf-8")
+        self.assertIn("build-windows:", ci_text)
+        self.assertIn("build-linux:", ci_text)
+        self.assertIn("build-onefile.bat", ci_text)
+        self.assertIn("build-onefile.sh", ci_text)
+        self.assertIn("release:", ci_text)
         self.assertTrue((ROOT / "requirements.txt").is_file())
         self.assertTrue((ROOT / "requirements-dev.txt").is_file())
         self.assertTrue((ROOT / "docs" / "REPRODUCIBLE_BUILD.md").is_file())

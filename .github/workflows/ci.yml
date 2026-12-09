@@ -1,15 +1,39 @@
-name: YUMI Py CI
+name: YUMI Py CI/CD
 
 on:
   push:
     branches: [main, master]
+    tags: ["v*"]
   pull_request:
     branches: [main, master]
   workflow_dispatch:
+    inputs:
+      build_binaries:
+        description: "Build Windows & Linux binaries"
+        type: boolean
+        required: false
+        default: true
+      publish_release:
+        description: "Publish/update GitHub Release assets (auto on v* tags)"
+        type: boolean
+        required: false
+        default: false
+      release_tag:
+        description: "Target tag when publishing manually (defaults to v<APP_VERSION>)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   test:
-    name: ${{ matrix.os }} (Python ${{ matrix.python-version }})
+    name: Test (${{ matrix.os }} / Python ${{ matrix.python-version }})
     strategy:
       fail-fast: false
       matrix:
@@ -24,10 +48,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python
+      - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
 
       - name: Install Linux Tk runtime
         if: runner.os == 'Linux'
@@ -57,3 +82,164 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           python -m pytest -v
+
+  build-windows:
+    name: Build Windows Binary (Nuitka)
+    needs: test
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.event_name != 'workflow_dispatch' || inputs.build_binaries)
+    runs-on: windows-latest
+    env:
+      YUMI_NO_PAUSE: "1"
+      YUMI_PY_CMD: "python"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Cache Nuitka compiler cache & Ventoy tools
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/AppData/Local/Nuitka
+            YUMI4Windows/ventoy-*-windows.zip
+          key: win-nuitka-${{ runner.arch }}-${{ hashFiles('build-onefile.bat', 'fetch_ventoy.py') }}
+          restore-keys: |
+            win-nuitka-${{ runner.arch }}-
+
+      - name: Build Windows onefile executable
+        shell: cmd
+        run: build-onefile.bat
+
+      - name: Verify executable & generate SHA-256 manifest
+        shell: pwsh
+        run: |
+          $ver = (python -c "import yumi_gui; print(yumi_gui.APP_VERSION)").Trim()
+          $exe = "dist/yumi_py-$ver.exe"
+          if (-not (Test-Path $exe)) { throw "Expected $exe not found" }
+          $size = (Get-Item $exe).Length
+          if ($size -lt 10485760) { throw "Built exe unexpectedly small: $size bytes" }
+          Write-Host "Built $exe ($size bytes)"
+          python scripts/release_audit.py --write-checksums dist --verify-checksums dist
+          Move-Item -Force dist/SHA256SUMS.txt dist/SHA256SUMS-windows.txt
+
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yumi-windows-exe
+          path: |
+            dist/yumi_py-*.exe
+            dist/SHA256SUMS-windows.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  build-linux:
+    name: Build Linux Binary (PyInstaller + Xft Tk)
+    needs: test
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.event_name != 'workflow_dispatch' || inputs.build_binaries)
+    runs-on: ubuntu-latest
+    env:
+      DEBIAN_FRONTEND: noninteractive
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux runtime/packaging helpers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y xvfb upx-ucl
+
+      - name: Cache custom Python + Xft Tcl/Tk toolchain (.pybuild)
+        uses: actions/cache@v4
+        with:
+          path: .pybuild
+          key: linux-pybuild-${{ runner.arch }}-${{ hashFiles('build-onefile.sh') }}
+
+      - name: Build Linux standalone binary
+        run: |
+          chmod +x build-onefile.sh
+          ./build-onefile.sh
+
+      - name: Verify binary & generate SHA-256 manifest
+        run: |
+          VER="$(python3 -c "import re, pathlib; m = re.search(r'^APP_VERSION\s*=\s*\"([^\"]+)\"', pathlib.Path('yumi_gui.py').read_text(encoding='utf-8'), re.M); print(m.group(1))")"
+          BIN="dist/yumi_py-${VER}"
+          test -f "$BIN"
+          chmod +x "$BIN"
+          SIZE="$(stat -c%s "$BIN")"
+          echo "Built $BIN ($SIZE bytes)"
+          test "$SIZE" -ge 10485760
+          python3 scripts/release_audit.py --write-checksums dist --verify-checksums dist
+          mv dist/SHA256SUMS.txt dist/SHA256SUMS-linux.txt
+
+      - name: Upload Linux build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yumi-linux-bin
+          path: |
+            dist/yumi_py-*
+            dist/SHA256SUMS-linux.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-linux]
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.build_binaries && inputs.publish_release)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Windows build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: yumi-windows-exe
+          path: release-assets
+
+      - name: Download Linux build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: yumi-linux-bin
+          path: release-assets
+
+      - name: Merge & verify SHA256SUMS.txt
+        run: |
+          cd release-assets
+          cat SHA256SUMS-windows.txt SHA256SUMS-linux.txt | tr -d '\r' > SHA256SUMS.txt
+          rm -f SHA256SUMS-windows.txt SHA256SUMS-linux.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${{ inputs.release_tag }}" ]; then
+            TAG="${{ inputs.release_tag }}"
+          else
+            VER="$(python3 -c "import re, pathlib; m = re.search(r'^APP_VERSION\s*=\s*\"([^\"]+)\"', pathlib.Path('yumi_gui.py').read_text(encoding='utf-8'), re.M); print(m.group(1))")"
+            TAG="v${VER}"
+          fi
+          echo "Publishing assets to release ${TAG}..."
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "YUMI Py Studio ${TAG}" --generate-notes
+          fi
+          gh release upload "$TAG" release-assets/* --clobber

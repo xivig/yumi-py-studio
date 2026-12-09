@@ -20,7 +20,8 @@ if not exist "!SCRIPT_DIR!yumi_engine\__init__.py" (
 
 :: -- Verify Python 3.9+ --------------------------------------------------------
 set "PY_CMD="
-call :try_py "py -3.9"
+if defined YUMI_PY_CMD call :try_py "%YUMI_PY_CMD%"
+if not defined PY_CMD call :try_py "py -3.9"
 if not defined PY_CMD call :try_py "py -3"
 if not defined PY_CMD call :try_py "python"
 if not defined PY_CMD (
