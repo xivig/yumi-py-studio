@@ -32,18 +32,18 @@ python -m unittest discover -s tests -v
   Outputs `dist\yumi_py-1.1.17.exe` with `yumi`, `yumi_engine`, `fetch_qemu`, and required assets bundled.
 - **Windows (Nuitka standalone folder)**:
   ```cmd
-  build-standalone.bat
+  scripts\build\build-standalone.bat
   ```
   Outputs `dist\yumi_gui.dist\yumi_py-1.1.17.exe`.
 - **Windows (PyInstaller one-file EXE)**:
   ```cmd
-  build-pyinstaller.bat
+  scripts\build\build-pyinstaller.bat
   ```
 - **Linux**:
   ```bash
   ./build-onefile.sh
   # or portable manylinux2014 Docker build:
-  ./build-manylinux2014.sh
+  ./scripts/build/build-manylinux2014.sh
   ```
 
 ## 5. Checksum Manifest & Signing

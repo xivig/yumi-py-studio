@@ -28,7 +28,7 @@ python yumi_gui.py
 
 - **Fast one-file executable via PyInstaller** (no C compiler download required):
   ```bat
-  build-pyinstaller.bat
+  scripts\build\build-pyinstaller.bat
   ```
   Outputs `dist\yumi_py-<version>.exe`.
 
@@ -40,7 +40,7 @@ python yumi_gui.py
 
 - **Standalone folder distribution via Nuitka**:
   ```bat
-  build-standalone.bat
+  scripts\build\build-standalone.bat
   ```
   Outputs `dist\yumi_gui.dist\yumi_py-<version>.exe`.
 
@@ -56,7 +56,7 @@ These scripts automatically detect Python 3.9+ (`py -3.9`, `py -3`, or `python`)
 
 - **Legacy glibc 2.17 build via Docker (`manylinux2014`)**:
   ```bash
-  bash build-manylinux2014.sh
+  bash scripts/build/build-manylinux2014.sh
   ```
   Outputs `dist/yumi_py-<version>-legacy`.
 

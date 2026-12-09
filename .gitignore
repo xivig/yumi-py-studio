@@ -14,8 +14,8 @@ __pycache__/
 .docker-home/
 
 # Build outputs (Nuitka / PyInstaller)
-build/
-dist/
+/build/
+/dist/
 *.dist/
 *.build/
 *.onefile-build/

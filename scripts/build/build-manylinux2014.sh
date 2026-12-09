@@ -8,7 +8,7 @@
 # Usage: bash build-manylinux2014.sh
 # ─────────────────────────────────────────────────────────────────────────────
 set -e
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 IMAGE="quay.io/pypa/manylinux2014_x86_64"
 
 if ! command -v docker &>/dev/null; then
@@ -27,8 +27,8 @@ if [ ! -f "$SCRIPT_DIR/yumi_engine/__init__.py" ]; then
     exit 1
 fi
 
-if [ ! -f "$SCRIPT_DIR/build-manylinux2014-inner.sh" ]; then
-    echo "ERROR: build-manylinux2014-inner.sh not found in $SCRIPT_DIR"
+if [ ! -f "$SCRIPT_DIR/scripts/build/build-manylinux2014-inner.sh" ]; then
+    echo "ERROR: scripts/build/build-manylinux2014-inner.sh not found in $SCRIPT_DIR"
     exit 1
 fi
 
@@ -71,7 +71,7 @@ docker run --rm \
     -e HOST_UID="$(id -u)" \
     -e HOST_GID="$(id -g)" \
     "$IMAGE" \
-    bash /io/build-manylinux2014-inner.sh
+    bash /io/scripts/build/build-manylinux2014-inner.sh
 
 # .docker-home is only scratch space for uv's cache/install — safe to remove
 rm -rf "$SCRIPT_DIR/.docker-home"

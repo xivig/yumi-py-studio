@@ -2,7 +2,7 @@
 setlocal enabledelayedexpansion
 title YUMI GUI - PyInstaller Windows Build Script
 
-set "SCRIPT_DIR=%~dp0"
+for %%I in ("%~dp0..\..") do set "SCRIPT_DIR=%%~fI\"
 set "SOURCE=%SCRIPT_DIR%yumi_gui.py"
 
 if not exist "%SOURCE%" (
