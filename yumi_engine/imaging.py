@@ -1,0 +1,2214 @@
+"""YUMI Py engine - Backup / restore / clone (raw drive imaging).
+
+Split out of yumi_gui.py (1.1.16) so the build compiles several
+smaller modules in parallel. Code is unchanged; yumi_gui re-exports every
+name, so yumi_gui.<name> still works.
+"""
+import errno
+from .errlog import ignored
+from .job_state import (  # noqa: F401
+    JobPhase,
+    JobTracker,
+    recovery_guidance,
+    validate_device_capacity,
+)
+from .core import (  # noqa: F401
+    BASE_DIR,
+    Dict,
+    IS_WINDOWS,
+    List,
+    Optional,
+    Path,
+    Tuple,
+    _check_output,
+    _popen,
+    _run,
+    hashlib,
+    json,
+    os,
+    queue,
+    re,
+    secrets,
+    shlex,
+    shutil,
+    subprocess,
+    sudo_script,
+    tempfile,
+    threading,
+    time,
+    uuid,
+)
+from .winraw import (  # noqa: F401
+    _Win32RawHandle,
+    _handle_query_identity,
+    _handle_query_length,
+)
+from .drives import (  # noqa: F401
+    _check_target,
+    _describe_target,
+    _device_is_boot_backing,
+    _guard_job_target,
+    _inject_linux_guard,
+    _physical_fp,
+    _windows_disk_identity_by_index,
+    _windows_letter_fstype,
+    _windows_volume_info_win32,
+    is_elevated,
+    yumi_root,
+)
+
+
+# ═════════════════════════════════════════════════════════════════════════
+# SECTION 8: BACKUP / RESTORE / CLONE (raw drive imaging) & WIN32 RAW I/O
+# ═════════════════════════════════════════════════════════════════════════
+# ── Backup / Restore / Clone (full raw drive image) ────────────────────────────
+#
+# All three are a straight sector-for-sector copy of the *whole physical
+# disk*, not just the data partition - that's deliberate: it's what "complete
+# copy" means here. Partition table, bootloader, EFI partition, YUMI/Ventoy
+# partition, everything comes along for free because a raw copy doesn't know
+# or care about partition boundaries; it just reads/writes bytes. Restoring
+# an image later recreates the disk exactly as it was, byte-for-byte.
+#
+# Linux uses the system's own `dd` (via the existing sudo/pkexec elevation
+# flow) - it's on virtually every distro by default, so there's nothing to
+# gain by replacing it. Windows does NOT bundle a separate dd.exe for this;
+# instead _raw_block_copy() below does the sector copy with plain Python
+# open()/read()/write() against \\.\PhysicalDriveN, since the app already
+# runs elevated on Windows (see main()'s startup admin-relaunch) and Python's
+# own file I/O on a device path talks straight to the same Win32
+# CreateFile/ReadFile/WriteFile calls any raw-imaging tool would use.
+
+def _format_eta(seconds: float) -> str:
+    """Format a seconds count as a short human string ('45s', '3m 12s',
+    '1h 05m'), or '' for a nonsensical/negative/NaN input."""
+    if seconds != seconds or seconds < 0:  # NaN guard
+        return ""
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds}s"
+    minutes, sec = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes}m {sec}s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h {minutes:02d}m"
+
+
+class _TransferRate:
+    """Smoothed throughput for a streaming transfer. Only counts bytes moved
+    in *this* session (pass the resume offset as start_bytes), so a resumed
+    download doesn't report an absurd speed/ETA, and uses an exponential
+    moving average so the ETA doesn't jitter chunk to chunk."""
+    def __init__(self, start_bytes: int = 0):
+        self._t = time.monotonic()
+        self._b = start_bytes
+        self.rate = 0.0  # bytes/sec, 0.0 until there's enough data
+
+    def update(self, done_bytes: int) -> float:
+        now = time.monotonic()
+        dt = now - self._t
+        if dt >= 0.5:
+            inst = (done_bytes - self._b) / dt
+            self.rate = inst if self.rate == 0.0 else 0.3 * inst + 0.7 * self.rate
+            self._t, self._b = now, done_bytes
+        return self.rate
+
+
+def _transfer_label(prefix: str, done: int, total: int, rate_bps: float) -> str:
+    """'name ... 512/4096 MB (38 MB/s, 1m 34s left)'. Omits the speed until
+    one is known and the ETA when the total size is unknown."""
+    mb = 1024 * 1024
+    size = f"{done // mb}/{total // mb} MB" if total else f"{done // mb} MB"
+    if rate_bps <= 0:
+        return f"{prefix} ... {size}"
+    speed = f"{rate_bps / mb:.1f}" if rate_bps < 10 * mb else f"{rate_bps / mb:.0f}"
+    eta = ""
+    if total and total > done:
+        e = _format_eta((total - done) / rate_bps)
+        eta = f", {e} left" if e else ""
+    return f"{prefix} ... {size} ({speed} MB/s{eta})"
+
+
+def _fmt_size(n: float) -> str:
+    n = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit in ("B", "KB") else f"{n:.1f} {unit}"
+        n /= 1024.0
+    return f"{n:.1f} TB"
+
+
+def _not_enough_space(dest_dir: Path, need: int, replacing: int = 0) -> str:
+    """'' if the drive has room for `need` bytes (minus a file that is about to be
+    overwritten), else a user-facing error. Never blocks on a check that itself
+    fails (e.g. a filesystem that can't report free space)."""
+    try:
+        free = shutil.disk_usage(str(dest_dir)).free
+    except Exception:
+        return ""
+    need = max(0, need - replacing)
+    if free >= need:
+        return ""
+    return (f"Not enough free space on the drive: {_fmt_size(need)} needed, "
+            f"{_fmt_size(free)} free. Remove something first (Manage Installed tab).")
+
+
+FAT32_MAX_FILE_BYTES = (4 * 1024 * 1024 * 1024) - 1  # 4,294,967,295 bytes (4 GiB - 1)
+FAT32_FS_NAMES = frozenset(("FAT32", "FAT", "VFAT", "MSDOS"))
+
+
+def _dest_fs_type(dest_path: Path) -> str:
+    """Best-effort uppercase filesystem name ('FAT32', 'EXFAT', 'NTFS', 'VFAT', ...)
+    for `dest_path`, or '' if unknown."""
+    try:
+        p = Path(dest_path)
+    except Exception:
+        return ""
+    if IS_WINDOWS:
+        drv = p.drive
+        if len(drv) >= 2 and drv[1] == ":" and drv[0].isalpha():
+            fs_type, _, _ = _windows_volume_info_win32(drv)
+            if not fs_type:
+                fs_type = _windows_letter_fstype(drv[:2])
+            return (fs_type or "").strip().upper()
+        try:
+            anchor = p.resolve().anchor
+        except Exception:
+            anchor = drv
+        if anchor and len(anchor) >= 2 and anchor[1] == ":" and anchor[0].isalpha():
+            fs_type, _, _ = _windows_volume_info_win32(anchor)
+            if not fs_type:
+                fs_type = _windows_letter_fstype(anchor[:2])
+            return (fs_type or "").strip().upper()
+        return ""
+    info = _linux_mount_info(p)
+    return (info[1] or "").strip().upper() if info else ""
+
+
+def _is_fat32_fs(dest_path: Path) -> bool:
+    """True when `dest_path` resides on a FAT/FAT32/VFAT filesystem subject to
+    the 4 GiB - 1 (4,294,967,295 byte) single-file size limit."""
+    return _dest_fs_type(dest_path) in FAT32_FS_NAMES
+
+
+def _fat32_file_limit_error(dest_dir: Path, file_bytes: int, label: str = "This file",
+                            persist_mb: int = 0) -> str:
+    """Return a clear user-facing error if `file_bytes` or the requested
+    persistence file exceeds FAT32's 4 GiB - 1 single-file limit on `dest_dir`,
+    or '' if allowed / non-FAT32."""
+    if not _is_fat32_fs(dest_dir):
+        return ""
+    if file_bytes > FAT32_MAX_FILE_BYTES:
+        return (
+            f"FAT32 filesystem limit: {label} ({_fmt_size(file_bytes)}) exceeds FAT32's 4 GB "
+            f"(4 GiB - 1) maximum single-file size. Format or prepare the drive as exFAT or NTFS "
+            f"(Prepare Drive / Drive Tools) to copy files larger than 4 GB."
+        )
+    if persist_mb > 0 and persist_mb * 1024 * 1024 > FAT32_MAX_FILE_BYTES:
+        return (
+            f"FAT32 filesystem limit: Persistence file ({persist_mb} MB) exceeds FAT32's 4 GB "
+            f"(4 GiB - 1) maximum single-file size. Set persistence under 4096 MB (e.g. 3584 MB), "
+            f"or format or prepare the drive as exFAT or NTFS."
+        )
+    return ""
+
+
+# Also captures dd's own transfer rate ("... copied, 12.3 s, 98.4 MB/s") so
+# our progress label can show throughput and an ETA instead of just bytes -
+# dd already computed the rate, no reason to make the user do the math.
+_DD_BYTES_RE    = re.compile(r"^\s*(\d+)\s+bytes\b")
+_DD_PROGRESS_RE = re.compile(
+    r"^\s*(\d+)\s+bytes\b.*copied,\s*[\d.]+\s*s,\s*([\d.]+)\s*([kKmMgG]?)B/s")
+
+def _make_dd_progress_callback(q: queue.Queue, total_bytes: int,
+                                label_prefix: str = "Copying",
+                                pct_range: Tuple[int, int] = (0, 100)):
+    """line_callback for sudo_script() that turns GNU dd's status=progress
+    lines ("1234567890 bytes ... copied, 12 s, 98 MB/s") into proper
+    {"type": "progress"} messages instead of raw log text, computing a
+    percentage against a known total size plus a rate/ETA using dd's own
+    reported throughput. Lines that don't match dd's progress format are
+    just logged as-is.
+
+    pct_range lets a caller confine this dd's share of the bar to a
+    sub-range (e.g. (0, 90)) instead of the full 0-100%, for scripts that
+    run dd as just one step among several - see
+    _make_persistence_progress_callback() for why that matters."""
+    lo, hi = pct_range
+    def callback(line: str):
+        m = _DD_PROGRESS_RE.match(line)
+        rate_bps = 0.0
+        if m:
+            copied = int(m.group(1))
+            unit_mult = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3}
+            rate_bps = float(m.group(2)) * unit_mult.get(m.group(3).upper(), 1)
+        else:
+            m2 = _DD_BYTES_RE.match(line)
+            if not m2:
+                if line.strip():
+                    q.put({"type": "log", "text": line})
+                return
+            copied = int(m2.group(1))
+        done_mb  = copied // (1024 * 1024)
+        rate_str = f" ({rate_bps / (1024*1024):.0f} MB/s)" if rate_bps else ""
+        if total_bytes > 0:
+            frac = max(0.0, min(1.0, copied / total_bytes))
+            pct  = lo + int(frac * (hi - lo))
+            total_mb = total_bytes // (1024 * 1024)
+            eta_str = ""
+            if rate_bps:
+                eta_str = f", {_format_eta((total_bytes - copied) / rate_bps)} left"
+            q.put({"type": "progress", "pct": pct,
+                   "label": f"{label_prefix} ... {done_mb}/{total_mb} MB{rate_str}{eta_str}"})
+        else:
+            q.put({"type": "progress", "pct": lo,
+                   "label": f"{label_prefix} ... {done_mb} MB{rate_str}"})
+    return callback
+
+
+# mke2fs, when its stdout isn't a real terminal (as here - we capture it
+# through a pipe), skips its fancy in-place spinner and just prints one
+# plain "<stage>: done" line per stage - no byte-level or percentage
+# progress is available from it at all, unlike dd. So these stages just
+# advance the bar by a fixed step each, rather than tracking real progress
+# within a stage.
+_MKE2FS_STAGES = (
+    "Allocating group tables",
+    "Writing inode tables",
+    "Creating journal",
+    "Writing superblocks and filesystem accounting information",
+)
+_MKE2FS_STAGE_RE = re.compile(
+    r"^(" + "|".join(re.escape(s) for s in _MKE2FS_STAGES) + r")\b.*\bdone\b",
+    re.IGNORECASE)
+
+
+def _make_persistence_progress_callback(q: queue.Queue, total_bytes: int,
+                                         label_prefix: str = "Creating persistence file"):
+    """line_callback for sudo_script() covering the whole Linux persistence
+    pipeline (dd zero-fill, then mke2fs) in one pass, as a single bar that
+    only ever moves forward.
+
+    dd's byte-accurate progress is scaled into 0-90% of the bar via
+    _make_dd_progress_callback's pct_range. mke2fs's four stage-completion
+    lines fill the remaining 90-100% in fixed 2.5%-wide steps, since
+    mke2fs itself gives no finer-grained progress to work with here.
+    Confining dd to 0-90% (rather than letting it reach 100% and then
+    having mke2fs's stages restart from 90%) is what keeps the bar
+    monotonic - dd finishing at 100% and then formatting appearing to
+    "rewind" to 90% would look like the operation had gone backwards.
+    """
+    dd_cb = _make_dd_progress_callback(q, total_bytes, label_prefix, pct_range=(0, 90))
+    stage_count = [0]
+    def callback(line: str):
+        if _DD_PROGRESS_RE.match(line) or _DD_BYTES_RE.match(line):
+            dd_cb(line)
+            return
+        stripped = line.strip()
+        if _MKE2FS_STAGE_RE.match(stripped):
+            stage_count[0] = min(stage_count[0] + 1, len(_MKE2FS_STAGES))
+            pct = 90 + int(stage_count[0] / len(_MKE2FS_STAGES) * 10)
+            q.put({"type": "progress", "pct": pct,
+                   "label": f"Formatting as ext4 ... step {stage_count[0]}/{len(_MKE2FS_STAGES)}"})
+            return
+        if stripped:
+            q.put({"type": "log", "text": line})
+    return callback
+
+
+def _linux_mount_info(drive: Path) -> Optional[Tuple[str, str, str]]:
+    """Return (device, fstype, options) for drive's filesystem from
+    /proc/mounts, or None if it can't be determined. Matches the longest
+    /proc/mounts entry whose mount point is drive or an ancestor of it, so
+    this still works if drive_root() ever returns a subdirectory of the
+    actual mount point rather than the mount point itself."""
+    if IS_WINDOWS:
+        return None
+    try:
+        drive_s = str(drive)
+        best_mp, best = "", None
+        with open("/proc/mounts", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 4:
+                    continue
+                dev    = parts[0]
+                mp     = parts[1].replace("\\040", " ")
+                fstype = parts[2]
+                opts   = parts[3]
+                if drive_s == mp or drive_s.startswith(mp.rstrip("/") + "/"):
+                    if len(mp) > len(best_mp):
+                        best_mp, best = mp, (dev, fstype, opts)
+        return best
+    except OSError:
+        return None
+
+
+# Filesystems with no real per-file Unix ownership - uid=/gid=/fmask=/dmask=
+# are baked in at the original mount() call and generally aren't re-applied
+# by a plain `mount -o remount`, so these need a full unmount+remount with
+# the option baked in from the start, not just a chown.
+_NO_OWNER_FILESYSTEMS = ("vfat", "exfat", "ntfs", "ntfs3", "fuseblk")
+
+# Auto Download can run several queued items concurrently (see
+# autodl_concurrency_var), and more than one of them can land on the same
+# drive at once. Without serializing the elevation/remount path below, two
+# threads hitting "needs elevation" for the same drive at the same moment
+# would race to umount/mount it out from under each other - one succeeds,
+# the other's umount fails with "device busy", surfacing as exactly the
+# "prompted for password, then complains it could not remount" sequence.
+# One lock per drive (not a single global lock) so unrelated drives are
+# never blocked on each other's fixup.
+_drive_writable_locks: Dict[str, threading.Lock] = {}
+_drive_writable_locks_guard = threading.Lock()
+
+
+def _get_drive_writable_lock(drive: Path) -> threading.Lock:
+    key = str(drive)
+    with _drive_writable_locks_guard:
+        lock = _drive_writable_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _drive_writable_locks[key] = lock
+        return lock
+
+
+def _ensure_drive_writable(target_dir: Path, drive: Path, q: queue.Queue) -> bool:
+    """Preflight check-and-fix for 'can the current user write here?' - call
+    this once, before any actual read/write work, from every job function
+    that writes under yumi_root(drive): ISO copies/downloads, Installed.txt,
+    ventoy.json, persistence files, remove/cleanup, etc.
+
+    Most removable-media mounts (vfat/exFAT via udisks2) are already owned
+    by the logged-in user, so this is a fast no-op almost all the time - it
+    only prompts for a password on drives where YUMI/ (or an ancestor of it)
+    turns out to be unwritable: an ext4-formatted drive that got mounted
+    without per-user ownership, or a vfat/exFAT drive mounted without a
+    uid=/gid= option at all (which defaults to uid=0/root, not the current
+    user - very possible with a manual `mount` or an unusual fstab entry;
+    normal desktop auto-mount via udisks2 sets uid= correctly on its own and
+    never hits this path).
+
+    Two different fixes are attempted, in order, because "can't write"
+    means something different depending on the filesystem:
+
+    1. chown -R the yumi_root(drive) tree to the current user, then a plain
+       `remount,rw`. Correct fix on filesystems with real per-file Unix
+       ownership (ext4, btrfs, etc), and also covers the simple case of a
+       drive that's genuinely just mounted read-only.
+
+    2. If step 1 didn't grant write access AND /proc/mounts reports a
+       filesystem type with no real per-file ownership (vfat/exFAT/ntfs),
+       do a full unmount + remount at the same mount point with uid=/gid=
+       explicitly set to the current user - preserving every other existing
+       mount option (fmask, dmask, iocharset, errors, etc), just adding or
+       replacing uid=/gid=. This is unmount+mount rather than `-o remount`
+       specifically because these drivers generally don't re-apply
+       uid=/gid=/fmask=/dmask= on a remount - only a fresh mount() call
+       re-parses them.
+
+    Neither of these can fix a drive that's read-only for a *hardware*
+    reason (a physical write-protect switch, a failing drive that dropped
+    to read-only at the block layer) - both attempts will fail cleanly in
+    that case, which is reported accurately rather than blamed on
+    "permissions".
+
+    Returns True if target_dir is (now) writable. Returns False if
+    elevation was needed and failed or was declined - callers should log
+    a done/error message themselves and stop, since the right wording
+    ("copy failed", "remove failed", etc.) is context-specific.
+    """
+    def log(msg, typ="log"):
+        q.put({"type": typ, "text": msg})
+
+    needs_elevation = False
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+    except PermissionError:
+        needs_elevation = True
+
+    if not needs_elevation and not os.access(target_dir, os.W_OK):
+        needs_elevation = True
+
+    if not needs_elevation:
+        return True
+
+    if IS_WINDOWS:
+        log(f"Permission denied writing to {target_dir}. "
+            "Try running YUMI as Administrator.", "error")
+        return False
+
+    lock = _get_drive_writable_lock(drive)
+    with lock:
+        # Another concurrent job for this same drive (e.g. a second Auto
+        # Download item that hit this same "needs elevation" branch a
+        # moment earlier) may have already fixed write access while we
+        # were waiting for this lock. Recheck before touching mount state
+        # at all - critically, before any umount - so two jobs can never
+        # both try to remount the same drive.
+        if os.access(target_dir, os.W_OK):
+            return True
+
+        log("Permission denied - retrying with elevated privileges "
+            "(you may be prompted for your password) ...")
+
+        # Captured now, before elevation - inside a root-run script, `id -u`
+        # would just report 0, not the actual invoking user.
+        uid, gid = os.getuid(), os.getgid()
+        root    = yumi_root(drive)
+        dir_q   = json.dumps(str(target_dir))
+        root_q  = json.dumps(str(root))
+        drive_q = json.dumps(str(drive))
+
+        # --- Attempt 1: chown (real-ownership filesystems) + plain remount,rw
+        # (covers a simply-read-only mount). Cheap, no unmount needed.
+        script = (
+            f"mkdir -p {dir_q}\n"
+            f"chown -R {uid}:{gid} {root_q} 2>/dev/null || true\n"
+            f"mount -o remount,rw {drive_q} 2>/dev/null || true\n"
+        )
+        rc = sudo_script(script, q)
+        if rc != 0:
+            log(f"Could not gain write access to {target_dir}.", "error")
+            return False
+
+        if os.access(target_dir, os.W_OK):
+            return True
+
+        # --- Attempt 2: for vfat/exFAT/ntfs (no real per-file ownership), the
+        # above was a no-op - uid=/gid= have to be baked in via a fresh mount,
+        # not a remount. Rebuild the mount's existing option string with
+        # uid=/gid= added/replaced, keeping everything else (fmask, dmask,
+        # iocharset, errors=...) intact.
+        info = _linux_mount_info(drive)
+        if info and info[1] in _NO_OWNER_FILESYSTEMS:
+            device, fstype, opts = info
+            kept = [o for o in opts.split(",")
+                    if o and not o.startswith(("uid=", "gid=", "ro"))]
+            kept += [f"uid={uid}", f"gid={gid}", "rw"]
+            new_opts = ",".join(kept)
+            log(f"{drive} is {fstype}-formatted and wasn't mounted with a "
+                f"uid= option (defaults to root-owned) - remounting with "
+                f"uid={uid},gid={gid} ...", "warn")
+
+            dev_q  = json.dumps(device)
+            fst_q  = json.dumps(fstype)
+            opts_q = json.dumps(new_opts)
+            # Plain umount can fail with "target is busy" if something still
+            # has an open handle on the drive (a file manager/thumbnailer
+            # that auto-opened it, a terminal cd'd into it, etc). Rather than
+            # failing outright, print what's holding it open (via fuser, if
+            # available - harmless no-op if it isn't installed) so the
+            # error is actionable, then fall back to a lazy unmount, which
+            # detaches the mount point immediately so the remount below can
+            # proceed right away even if the old handle takes a moment to
+            # actually release.
+            remount_script = (
+                f"if ! umount {drive_q} 2>&1; then\n"
+                f"  echo 'umount failed - checking what still has it open:'\n"
+                f"  fuser -vm {drive_q} 2>&1 || true\n"
+                f"  echo 'retrying with a lazy unmount...'\n"
+                f"  umount -l {drive_q}\n"
+                f"fi\n"
+                f"mount -t {fst_q} -o {opts_q} {dev_q} {drive_q}\n"
+            )
+            rc2 = sudo_script(remount_script, q)
+            if rc2 != 0:
+                log(f"Could not remount {drive} with the needed options - it "
+                    "may be busy (something has a file open on it, or a "
+                    "terminal is cd'd into it). Close anything using the "
+                    f"drive and try again, or run manually:\n"
+                    f"  sudo umount {drive} && sudo mount -t {fstype} "
+                    f"-o {new_opts} {device} {drive}", "error")
+                return False
+
+        if not os.access(target_dir, os.W_OK):
+            still_ro = bool(_linux_mount_info(drive) and
+                             "ro" in _linux_mount_info(drive)[2].split(","))
+            if still_ro:
+                log(f"{drive} is still mounted read-only after trying to fix "
+                    "that. This usually means the device itself is hardware "
+                    "write-protected - a locked SD card/USB write-protect "
+                    "switch, or a drive that dropped to read-only after "
+                    "detecting an error - rather than a permissions problem. "
+                "Check for a physical write-protect switch, or run "
+                "`dmesg | tail` after reconnecting the drive to check for "
+                "a hardware error.", "error")
+        else:
+            log(f"Still no write access to {target_dir} after elevation. "
+                "As a workaround, you can run YUMI itself with sudo for "
+                "this session.", "error")
+        return False
+    return True
+
+
+def _linux_disk_total_bytes(device: str) -> int:
+    """Read a whole disk's exact byte size from sysfs (in 512-byte sectors).
+    Unprivileged - /sys/class/block/*/size is world-readable - so this works
+    without elevation, unlike actually opening the device node for I/O."""
+    try:
+        name = os.path.basename(device.rstrip("/"))
+        size_file = Path(f"/sys/class/block/{name}/size")
+        return int(size_file.read_text().strip()) * 512
+    except Exception:
+        return 0
+
+
+def _windows_disk_total_bytes(disk_num) -> int:
+    """Read a physical disk's exact byte size via Get-CimInstance
+    (PowerShell), falling back to the older wmic-based query for older
+    Windows builds. Deliberately Win32_DiskDrive (the whole physical
+    disk), not Win32_LogicalDisk (a single partition) - a full raw
+    backup needs the whole-disk size, which isn't tracked anywhere else
+    (list_drives() only records the size of the data partition it
+    displays).
+
+    Was wmic-only until this - which fails soft (returns 0) rather than
+    raising, so a system missing wmic.exe (removed by default on newer
+    Windows builds) wouldn't see an error here, just a raw backup sized
+    as 0 bytes."""
+    try:
+        script = (
+            f"(Get-CimInstance Win32_DiskDrive -Filter \"Index={int(disk_num)}\").Size"
+        )
+        out = _check_output(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            text=True, errors="replace", timeout=8,
+        ).strip()
+        if out:
+            return int(out.splitlines()[0].strip())
+    except Exception:
+        ignored()
+    try:
+        out = _check_output(
+            ["wmic", "diskdrive", "where", f"Index={int(disk_num)}",
+             "get", "Size", "/value"],
+            text=True, errors="replace", timeout=8,
+        )
+        m = re.search(r"Size=(\d+)", out)
+        return int(m.group(1)) if m else 0
+    except Exception:
+        return 0
+
+
+def _is_win_device_path(path: str) -> bool:
+    return IS_WINDOWS and str(path).startswith("\\\\.\\")
+_FSCTL_LOCK_VOLUME     = 0x00090018
+_FSCTL_DISMOUNT_VOLUME = 0x00090020
+_IOCTL_DISK_UPDATE_PROPERTIES = 0x00070140
+
+
+def _open_copy_endpoint(path: str, writable: bool):
+    """Open one end of a raw copy - a \\\\.\\PhysicalDriveN / \\\\.\\<letter>:
+    device path via _Win32RawHandle, or a plain image file via open(). Image
+    file destinations are always freshly created ("wb"); device paths are
+    always opened as an existing node (a physical drive/volume always
+    exists, there's nothing to "create")."""
+    if _is_win_device_path(path):
+        return _Win32RawHandle(path, writable=writable)
+    return open(path, "wb" if writable else "rb", buffering=0)
+
+
+def _win32_lock_and_dismount_letter(letter: str, q: queue.Queue) -> Optional[_Win32RawHandle]:
+    """Open \\\\.\\<letter>: and lock+dismount it so Windows will release its
+    hold on the underlying physical disk. Returns the open handle - which
+    must be kept open, and later closed, to keep the lock held - or None if
+    the volume couldn't be opened at all."""
+    letter = letter.rstrip("\\")
+    if not letter.endswith(":"):
+        letter += ":"
+    try:
+        h = _Win32RawHandle(f"\\\\.\\{letter}", writable=True)
+    except OSError as exc:
+        q.put({"type": "log", "text": f"Couldn't open {letter} to dismount it: {exc}"})
+        return None
+    if not h.ioctl(_FSCTL_LOCK_VOLUME):
+        q.put({"type": "log", "text": f"Couldn't lock {letter} - continuing anyway."})
+    h.ioctl(_FSCTL_DISMOUNT_VOLUME)
+    return h
+
+
+def _open_and_verify_raw_disk_handle(disk_num, expected_serial: str,
+                                      expected_gb: float, q: queue.Queue
+                                      ) -> Tuple[Optional["_Win32RawHandle"], str]:
+    """Open \\\\.\\PhysicalDrive{disk_num} for writing and verify its
+    identity through that SAME open handle, rather than by a separate WMI
+    query keyed on the disk number (what the fingerprint check in
+    _check_target() and the other last-second rechecks do).
+
+    This is the strongest verification available here: once CreateFile
+    succeeds, the returned HANDLE stays bound to that specific underlying
+    device object for its entire lifetime - nothing that happens to disk
+    numbers or drive letters afterward (a drive unplugged/replugged
+    elsewhere, WMI/Explorer reassigning something) can make the handle
+    silently start referring to a different disk. Re-querying by index
+    right before a write only shrinks that race; holding a verified
+    handle across the whole write eliminates it, because the handle IS
+    the write target from here on - there's no path string left to
+    re-resolve.
+
+    Returns (handle, "") on success - caller owns the handle and must
+    close it - or (None, reason) on failure, with the handle already
+    closed if it was opened at all.
+    """
+    path = f"\\\\.\\PhysicalDrive{disk_num}"
+    try:
+        h = _Win32RawHandle(path, writable=True)
+    except OSError as exc:
+        return None, f"Could not open Disk {disk_num}: {exc}"
+
+    def _fail(reason: str):
+        try:
+            h.close()
+        except Exception:
+            ignored()
+        return None, reason
+
+    try:
+        identity = _handle_query_identity(h)
+        length   = _handle_query_length(h)
+        if identity is not None and length is not None:
+            live_gb = round(length / 1024**3, 1)
+        else:
+            # This device's driver doesn't support one of the IOCTLs above
+            # (uncommon, but some virtual/RAID/card-reader stacks don't) -
+            # fall back to the WMI-by-index check used elsewhere rather
+            # than silently skipping verification. The handle is still
+            # good to write through once this passes.
+            q.put({"type": "log", "text": f"Disk {disk_num}: handle-based "
+                                            f"identity check unavailable, "
+                                            f"falling back to WMI."})
+            identity = _windows_disk_identity_by_index(disk_num)
+            if identity is None:
+                return _fail(f"Could not verify Disk {disk_num} before writing.")
+            live_gb = identity.get("size_gb", 0)
+
+        if expected_serial and identity.get("serial") and identity["serial"] != expected_serial:
+            return _fail(f"Disk {disk_num}'s serial number no longer matches "
+                         f"the drive you confirmed - the disk numbering has "
+                         f"shifted. Refresh the drive list and try again.")
+        if expected_gb and live_gb and abs(live_gb - expected_gb) > max(0.5, expected_gb * 0.05):
+            return _fail(f"Disk {disk_num} is {live_gb:.1f} GB, but the "
+                         f"drive you confirmed was {expected_gb:.1f} GB - "
+                         f"the disk numbering appears to have shifted. "
+                         f"Refresh the drive list and try again.")
+        return h, ""
+    except Exception as exc:
+        return _fail(f"Could not verify Disk {disk_num} before writing: {exc}")
+
+
+# diskpart.exe often exits with the raw HRESULT of whatever Win32 error
+# killed the script, rather than a plain 0/1 - e.g. 2147942421 decimal is
+# 0x80070015, HRESULT_FROM_WIN32(ERROR_NOT_READY). diskpart's own blanket
+# "Try running as Administrator" suggestion is wrong for most of these, so
+# map the ones we actually see to accurate guidance. Also marks which are
+# worth an automatic retry: ERROR_NOT_READY in particular is very often
+# just the drive/card-reader still settling right after being selected,
+# and clears up on its own within a couple seconds.
+_DISKPART_HRESULT_HINTS = {
+    0x80070015: (
+        "The drive wasn't ready yet (still settling after being selected - "
+        "common with USB card readers). Retrying...",
+        True,
+    ),
+    0x80070005: (
+        "Access denied - close any Explorer window, other program, or "
+        "backup/antivirus tool that has the drive open, then try again.",
+        False,
+    ),
+    0x80070013: (
+        "The drive is write-protected (check for a physical lock switch on "
+        "the card/drive, or its adapter).",
+        False,
+    ),
+    0x8007001F: (
+        "A device attached to the system is not functioning - try a "
+        "different USB port, cable, or card reader.",
+        False,
+    ),
+}
+
+def _diskpart_rc_hint(rc: int) -> Tuple[str, bool]:
+    """Returns (message, worth_retrying) for a diskpart.exe exit code.
+    Falls back to a generic message for codes not in the table above."""
+    entry = _DISKPART_HRESULT_HINTS.get(rc & 0xFFFFFFFF if rc < 0 else rc)
+    if entry:
+        return entry
+    return (f"diskpart exited {rc}.", False)
+
+def _diskpart_set_disk_offline(disk_num, offline: bool, q: queue.Queue) -> int:
+    """Take a Windows FIXED physical disk offline (or back online) via
+    diskpart. Only used for fixed (non-removable) disks - see
+    _prepare_disk_for_raw_write for why.
+    """
+    diskpart_lines = [f"select disk {disk_num}",
+                       "offline disk" if offline else "online disk", "exit"]
+    fd, tmp_path = tempfile.mkstemp(suffix=".txt", prefix="yumidiskpart-")
+    try:
+        with os.fdopen(fd, "w", newline="") as f_:
+            f_.write("\r\n".join(diskpart_lines) + "\r\n")
+        proc = _run(["diskpart", "/S", tmp_path], capture_output=True,
+                    text=True, timeout=60)
+        return proc.returncode
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            ignored()
+
+
+def _prepare_disk_for_raw_write(disk_num, letters: List[str], removable: bool,
+                                 q: queue.Queue):
+    """Get exclusive raw write access to a disk, using whichever strategy
+    actually works for that disk - and this genuinely differs by disk type:
+
+    Fixed disks: locking and dismounting every volume isn't enough - Windows'
+    Partition Manager keeps its own exclusive hold at the disk level that
+    per-volume locking doesn't release. diskpart's "offline disk" is what
+    actually works here.
+
+    Removable disks: Windows' Virtual Disk Service refuses to take removable
+    media offline at all (VDS_E_DISK_REMOVEABLE, "The operation is not
+    supported on removable media"). Locking and dismounting each volume
+    directly - what Win32 Disk Imager, Rufus, and dd-for-Windows all do -
+    works fine for removable media instead.
+
+    Returns an opaque token to pass to _release_disk_after_raw_write once
+    the raw write is done.
+    """
+    if not removable and disk_num and str(disk_num).isdigit():
+        q.put({"type": "log",
+               "text": f"Taking Disk {disk_num} offline to get raw write access ..."})
+        off_rc = _diskpart_set_disk_offline(disk_num, True, q)
+        if off_rc != 0:
+            q.put({"type": "log",
+                   "text": f"Could not take Disk {disk_num} offline (diskpart "
+                           f"exited {off_rc}) - write may fail with an "
+                           "access-denied error."})
+        return ("offline", disk_num)
+
+    if letters:
+        q.put({"type": "log", "text": f"Dismounting {', '.join(letters)} to get raw write access ..."})
+    handles = []
+    for letter in letters or []:
+        if not letter:
+            continue
+        h = _win32_lock_and_dismount_letter(letter, q)
+        if h is not None:
+            handles.append(h)
+    return ("locked", handles)
+
+
+def _release_disk_after_raw_write(token, q: queue.Queue) -> None:
+    kind, payload = token
+    if kind == "offline":
+        disk_num = payload
+        q.put({"type": "log", "text": f"Bringing Disk {disk_num} back online ..."})
+        _diskpart_set_disk_offline(disk_num, False, q)
+    else:
+        for h in payload:
+            try:
+                h.close()
+            except Exception:
+                ignored()
+
+
+def _diskpart_clear_readonly(disk_num, q: queue.Queue) -> int:
+    """Clear the disk-level read-only attribute via diskpart.
+
+    Windows sometimes marks a disk read-only at the disk level - distinct
+    from any per-volume read-only flag - after certain previous operations,
+    some card-reader/enclosure drivers, or a Group Policy restriction. When
+    that's set, WriteFile to \\\\.\\PhysicalDriveN fails with "Access is
+    denied" even once every volume on the disk is locked and dismounted,
+    and even from an elevated process. Clearing it is a harmless no-op when
+    the flag isn't already set, so this always runs before a raw write to
+    be safe - unlike diskpart's "offline disk", "attributes disk clear
+    readonly" works fine on removable media too.
+    """
+    diskpart_lines = [f"select disk {disk_num}",
+                       "attributes disk clear readonly", "exit"]
+    fd, tmp_path = tempfile.mkstemp(suffix=".txt", prefix="yumireadonly-")
+    try:
+        with os.fdopen(fd, "w", newline="") as f_:
+            f_.write("\r\n".join(diskpart_lines) + "\r\n")
+        proc = _run(["diskpart", "/S", tmp_path], capture_output=True,
+                    text=True, timeout=30)
+        return proc.returncode
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            ignored()
+
+
+def _wait_for_disk_volume(disk_num, timeout: float = 8.0, interval: float = 0.4) -> bool:
+    """Poll until Windows has actually enumerated a volume on this disk, so
+    a diskpart 'format' run right after has something to act on.
+
+    diskpart's own "create partition primary" can report success before
+    the corresponding volume is registered with the volume manager yet -
+    a "format" issued immediately after (even in a later, separate
+    diskpart invocation) can then fail with "There is no volume selected"
+    purely from that race, not from anything wrong with the partition
+    itself. This is a known, widely-reported diskpart timing issue, not
+    specific to this app or this disk. See run_wipe, which calls this
+    between creating the partition and formatting it.
+
+    Returns True once a volume shows up, or False if the timeout elapses
+    first - callers should still attempt the format either way rather
+    than wait forever, so diskpart's own error (if any) surfaces normally.
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            out = _check_output(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                 f"(Get-Partition -DiskNumber {int(disk_num)} "
+                 f"-ErrorAction SilentlyContinue | "
+                 f"Get-Volume -ErrorAction SilentlyContinue).UniqueId"],
+                text=True, errors="replace", timeout=5)
+            if out.strip():
+                return True
+        except Exception:
+            ignored()
+        time.sleep(interval)
+    return False
+
+
+def _windows_disk_partition_style(disk_num) -> str:
+    """Return 'GPT' or 'MBR' for a physical disk via PowerShell's Get-Disk,
+    or '' if it can't be determined. Needed because diskpart's "uniqueid
+    disk" wants a differently-shaped ID depending on which one it is - an
+    8 hex-digit MBR signature vs a full GPT GUID - and passing the wrong
+    shape fails outright."""
+    try:
+        out = _check_output(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+             f"(Get-Disk -Number {int(disk_num)}).PartitionStyle"],
+            text=True, errors="replace", timeout=8,
+        )
+        style = out.strip().upper()
+        return style if style in ("GPT", "MBR") else ""
+    except Exception:
+        return ""
+
+
+def _diskpart_regenerate_disk_signature(disk_num, q: queue.Queue) -> int:
+    """Give the destination disk a fresh, unique disk signature/GUID via
+    diskpart, right after a successful raw write.
+
+    A raw image copy is byte-for-byte, which includes the source drive's
+    MBR disk signature (or GPT disk/partition GUIDs). Windows uses that
+    signature to track disks in the registry (HKLM\\SYSTEM\\MountedDevices)
+    and expects every attached disk to have a unique one - if the
+    destination ends up sharing a signature with another disk Windows has
+    already seen (most obviously the original source drive, still attached
+    right after a Clone, or another drive previously restored from the same
+    image), Windows can take the newer one offline, reassign drive letters
+    unpredictably, or prompt to initialize it as if unformatted (the "disk
+    signature collision" warning in Disk Management).
+
+    Note this needs an *explicit* new ID: diskpart's "uniqueid disk" with
+    no ID given only *displays* the disk's current signature, it doesn't
+    change it - a bare "uniqueid disk" silently does nothing useful here.
+    So a fresh one is generated here instead and passed explicitly, shaped
+    to match the disk's actual partition style (an 8 hex-digit signature
+    for MBR, a GUID for GPT - the wrong shape is rejected outright). Falls
+    back to trying MBR's format if the style can't be determined, since
+    that's what this app's own Wipe & Format and most small USB images use.
+
+    Also rescans both before AND after the change via diskpart, AND issues
+    IOCTL_DISK_UPDATE_PROPERTIES directly against the physical drive
+    afterward. The ID gets written to disk correctly either way - the
+    problem is Windows' already-running Partition Manager/PnP layer keeps
+    the *old* signature cached in memory once a disk has been "seen", and
+    neither writing the new bytes nor diskpart's own "rescan" reliably
+    forces it to re-read and notice the change (rescan mostly looks for
+    disks/volumes appearing or disappearing, not for a known disk's
+    on-disk contents having changed under it). IOCTL_DISK_UPDATE_PROPERTIES
+    is the documented way to force that re-read on a specific disk right
+    now - it's the same thing that happens automatically on a fresh PnP
+    arrival, i.e. exactly what unplugging and replugging the drive was
+    forcing the OS to do. Non-fatal if any of this fails - logged as a
+    heads-up, not an error; the data on disk is correct regardless.
+    """
+    style = _windows_disk_partition_style(disk_num)
+    if style == "GPT":
+        new_id = "{" + str(uuid.uuid4()).upper() + "}"
+    else:
+        new_id = secrets.token_hex(4).upper()  # 8 hex digits, MBR signature shape
+
+    diskpart_lines = ["rescan", f"select disk {disk_num}",
+                       f"uniqueid disk ID={new_id}", "rescan", "exit"]
+    fd, tmp_path = tempfile.mkstemp(suffix=".txt", prefix="yumisig-")
+    try:
+        with os.fdopen(fd, "w", newline="") as f_:
+            f_.write("\r\n".join(diskpart_lines) + "\r\n")
+        proc = _run(["diskpart", "/S", tmp_path], capture_output=True,
+                    text=True, timeout=30)
+        rc = proc.returncode
+        # If the style guess was wrong (unknown style fell back to MBR but
+        # the disk is actually GPT, or vice versa), diskpart rejects the ID
+        # shape - retry once with the other shape before giving up.
+        if rc != 0 and not style:
+            alt_id = ("{" + str(uuid.uuid4()).upper() + "}"
+                      if not new_id.startswith("{") else
+                      secrets.token_hex(4).upper())
+            alt_lines = ["rescan", f"select disk {disk_num}",
+                         f"uniqueid disk ID={alt_id}", "rescan", "exit"]
+            with open(tmp_path, "w", newline="") as f_:
+                f_.write("\r\n".join(alt_lines) + "\r\n")
+            proc2 = _run(["diskpart", "/S", tmp_path], capture_output=True,
+                        text=True, timeout=30)
+            rc = proc2.returncode
+        _win32_update_disk_properties(disk_num, q)
+        return rc
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            ignored()
+
+
+def _win32_update_disk_properties(disk_num, q: queue.Queue) -> None:
+    """Force Windows to re-read a physical disk's partition table/signature
+    from the media right now, via IOCTL_DISK_UPDATE_PROPERTIES - the
+    documented way to trigger the same re-read that normally only happens
+    on a fresh PnP device arrival (i.e. what unplugging and replugging the
+    drive was forcing). Best-effort and silent on failure: called right
+    after _diskpart_regenerate_disk_signature, where the on-disk data is
+    already correct regardless of whether the OS's live view updates
+    immediately or needs a moment/replug to catch up.
+    """
+    if not IS_WINDOWS or not str(disk_num).isdigit():
+        return
+    phys = f"\\\\.\\PhysicalDrive{disk_num}"
+    try:
+        h = _Win32RawHandle(phys, writable=True)
+    except OSError:
+        return
+    try:
+        ok = h.ioctl(_IOCTL_DISK_UPDATE_PROPERTIES)
+        q.put({"type": "log",
+               "text": "Refreshed Windows' view of the disk."
+                       if ok else
+                       "Couldn't refresh Windows' view of the disk - it may "
+                       "still show a signature collision until you unplug "
+                       "and replug it."})
+    finally:
+        h.close()
+
+
+def _copy_progress_label(copied: int, cap_bytes: int, elapsed: float,
+                          label_prefix: str) -> Tuple[int, str]:
+    """Shared by _raw_block_copy and _verify_raw_copy - builds the same
+    "... X/Y MB (Z MB/s, ETA left)" label from a byte count and elapsed
+    wall-clock time, so the copy and verify passes look consistent."""
+    done_mb  = copied // (1024 * 1024)
+    rate_bps = copied / elapsed if elapsed > 1.0 else 0.0
+    rate_str = f" ({rate_bps / (1024*1024):.0f} MB/s)" if rate_bps else ""
+    if cap_bytes:
+        pct = max(0, min(100, int(copied / cap_bytes * 100)))
+        total_mb = cap_bytes // (1024 * 1024)
+        eta_str = ""
+        if rate_bps:
+            eta_str = f", {_format_eta((cap_bytes - copied) / rate_bps)} left"
+        return pct, f"{label_prefix} ... {done_mb}/{total_mb} MB{rate_str}{eta_str}"
+    return 0, f"{label_prefix} ... {done_mb} MB{rate_str}"
+
+
+def _raw_block_copy(src_path: str, dst_path: str, q: queue.Queue, *,
+                     cap_bytes: int = 0, label_prefix: str = "Copying",
+                     block_size: int = 4 * 1024 * 1024,
+                     compute_hash: bool = False,
+                     cancel_event: Optional[threading.Event] = None,
+                     dst_handle=None,
+                     ) -> Tuple[int, int, Optional[str]]:
+    """Sector-for-sector copy between two raw paths - a physical drive
+    (\\\\.\\PhysicalDriveN), a volume (\\\\.\\<letter>:), or a plain image
+    file - reporting progress (including a live transfer rate and ETA once
+    it's had a second to measure one) to `q` as it goes. This is what backs
+    Backup/Restore/Clone on Windows instead of bundling a separate dd.exe.
+
+    `cap_bytes`, if given, stops the copy at that many bytes even if the
+    source has more to give - used to avoid overrunning a smaller
+    destination drive on restore/clone. The source's own EOF is always
+    respected regardless.
+
+    `compute_hash`, if True, hashes every chunk as it's read from the
+    source (essentially free - the disk I/O dominates, not the hashing) and
+    returns the digest, so a caller doing an opt-in verify pass can re-read
+    the destination afterward and compare against this without needing a
+    second read of the (possibly much larger, or no-longer-conveniently-
+    accessible) source.
+
+    `cancel_event`, if given, is checked after every chunk - if set, the
+    copy stops where it is (whatever's been written so far stays written;
+    there's no partial-chunk rollback) and returns rc=2 rather than 0/1, so
+    the caller can tell "the user stopped this" apart from "this failed".
+
+    `dst_handle`, if given, is an already-open _Win32RawHandle to write
+    through instead of opening dst_path fresh - used by Restore/Clone on
+    Windows so the handle that was identity-verified right before the
+    write (see _open_and_verify_raw_disk_handle) is the SAME handle the
+    write actually happens through, with no re-open/re-resolve step - and
+    therefore no gap for the disk number to have drifted in - between
+    verification and the write itself. Ownership stays with the caller:
+    this function will not close a handle it didn't open itself, and
+    dst_path is ignored when dst_handle is given.
+
+    Returns (returncode, bytes_copied, hex_digest_or_None). rc is 0 for a
+    complete copy, 1 for an error, 2 for a user cancellation.
+    """
+    hasher = hashlib.sha256() if compute_hash else None
+    copied = 0
+    last_pct = -1
+    last_emit_t = 0.0
+    start_t = time.time()
+    fsrc = None
+    fdst = dst_handle
+    owns_dst = dst_handle is None
+    try:
+        fsrc = _open_copy_endpoint(src_path, writable=False)
+        if fdst is None:
+            fdst = _open_copy_endpoint(dst_path, writable=True)
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                fdst.flush()
+                q.put({"type": "log", "text": f"{label_prefix} cancelled by user."})
+                return 2, copied, (hasher.hexdigest() if hasher is not None else None)
+            to_read = block_size
+            if cap_bytes:
+                remaining = cap_bytes - copied
+                if remaining <= 0:
+                    break
+                to_read = min(block_size, remaining)
+            chunk = fsrc.read(to_read)
+            if not chunk:
+                break
+            if hasher is not None:
+                hasher.update(chunk)
+            fdst.write(chunk)
+            copied += len(chunk)
+
+            now = time.time()
+            emit = (int(copied / cap_bytes * 100) != last_pct if cap_bytes
+                    else (now - last_emit_t) >= 0.5)
+            if emit:
+                pct, label = _copy_progress_label(copied, cap_bytes,
+                                                   now - start_t, label_prefix)
+                last_pct, last_emit_t = pct, now
+                q.put({"type": "progress", "pct": pct, "label": label})
+        fdst.flush()
+    except Exception as exc:
+        q.put({"type": "error", "text": f"{label_prefix} failed: {exc}"})
+        return 1, copied, None
+    finally:
+        try:
+            if fsrc is not None:
+                fsrc.close()
+        except Exception:
+            ignored()
+        if owns_dst and fdst is not None:
+            try:
+                fdst.close()
+            except Exception:
+                ignored()
+    return 0, copied, (hasher.hexdigest() if hasher is not None else None)
+
+
+def _verify_raw_copy(path: str, expected_hex: str, total_bytes: int,
+                      q: queue.Queue, label_prefix: str = "Verifying",
+                      block_size: int = 4 * 1024 * 1024,
+                      cancel_event: Optional[threading.Event] = None
+                      ) -> Optional[bool]:
+    """Re-read `path` (a physical drive, volume, or plain file) and check
+    its hash against `expected_hex` - the opt-in verification pass for
+    Backup/Restore/Clone. Cheaper than a second full read of the source: the
+    source's hash is already computed once, during the original copy (see
+    _raw_block_copy's compute_hash), so this only has to read the
+    destination back.
+
+    Returns True on a match, False on a mismatch or read error (reported to
+    `q` as an error either way), or None if `cancel_event` was set partway
+    through - distinct from False so the caller can tell "the user stopped
+    this" apart from "this actually failed".
+    """
+    hasher = hashlib.sha256()
+    copied = 0
+    last_pct = -1
+    last_emit_t = 0.0
+    start_t = time.time()
+    f = None
+    try:
+        f = _open_copy_endpoint(path, writable=False)
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                q.put({"type": "log", "text": f"{label_prefix} cancelled by user."})
+                return None
+            to_read = block_size
+            if total_bytes:
+                remaining = total_bytes - copied
+                if remaining <= 0:
+                    break
+                to_read = min(block_size, remaining)
+            chunk = f.read(to_read)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            copied += len(chunk)
+
+            now = time.time()
+            emit = (int(copied / total_bytes * 100) != last_pct if total_bytes
+                    else (now - last_emit_t) >= 0.5)
+            if emit:
+                pct, label = _copy_progress_label(copied, total_bytes,
+                                                   now - start_t, label_prefix)
+                last_pct, last_emit_t = pct, now
+                q.put({"type": "progress", "pct": pct, "label": label})
+    except Exception as exc:
+        q.put({"type": "error", "text": f"{label_prefix} failed: {exc}"})
+        return False
+    finally:
+        if f is not None:
+            try:
+                f.close()
+            except Exception:
+                ignored()
+
+    match = hasher.hexdigest() == expected_hex
+    if match:
+        q.put({"type": "log", "text": "Verification passed - written data matches the source."})
+    else:
+        q.put({"type": "error",
+               "text": "Verification FAILED - the data written to the destination does not "
+                       "match the source. The copy may be corrupt; try again, ideally with a "
+                       "different cable/port, or check the drive for errors."})
+    return match
+
+
+
+def run_backup_drive(body: dict, q: queue.Queue):
+    device       = body.get("device", "")
+    img_path     = body.get("imgPath", "")
+    total_bytes  = int(body.get("totalBytes", 0) or 0)
+    verify       = bool(body.get("verify", True))
+    dry_run      = bool(body.get("dry_run", False))
+    cancel_event = body.get("cancel_event")
+
+    def log(msg, typ="log"):
+        q.put({"type": typ, "text": msg})
+
+    tracker = JobTracker(
+        "backup_drive",
+        q,
+        target=f"{device} -> {img_path}",
+        dry_run=dry_run,
+        cancel_event=cancel_event,
+    )
+
+    def _finish_backup(rc_val: int, err_msg: str = ""):
+        if rc_val == 0:
+            tracker.transition(JobPhase.COMPLETED, err_msg or "Backup completed")
+        elif rc_val == 2:
+            tracker.transition(JobPhase.CANCELLED, err_msg or "Backup cancelled")
+        else:
+            log(recovery_guidance("backup_drive", "failed", details=err_msg), "warn")
+            tracker.transition(JobPhase.FAILED, err_msg or f"Backup exited {rc_val}")
+        q.put({"type": "done", "rc": rc_val})
+
+    tracker.transition(JobPhase.VALIDATING, "Validating backup source drive and destination image path")
+    if cancel_event is not None and cancel_event.is_set():
+        return _finish_backup(2, "Cancelled before start")
+
+    if not device or not img_path:
+        log("Missing source drive or destination file.", "error")
+        return _finish_backup(1, "Missing source drive or destination file")
+
+    try:
+        free_dst = shutil.disk_usage(str(Path(img_path).resolve().parent)).free
+    except Exception:
+        free_dst = 0
+    if total_bytes and free_dst:
+        cap_ok, cap_msg = validate_device_capacity(
+            total_bytes, free_dst, operation="Backup Drive"
+        )
+        if not cap_ok:
+            log(cap_msg, "error")
+            return _finish_backup(1, cap_msg)
+
+    if dry_run:
+        plan = [
+            f"Read-only source: {device} ({total_bytes} bytes)",
+            f"Destination image: {img_path}",
+            f"Independent SHA-256 read-back verify: {verify}",
+        ]
+        q.put({"type": "dry_run", "operation": "backup_drive", "recoverable": True, "plan": plan})
+        for ln in plan:
+            log(f"[DRY RUN] {ln}")
+        log(recovery_guidance("backup_drive", "dry_run"))
+        return _finish_backup(0, "Dry-run validated")
+
+    if IS_WINDOWS:
+        if not is_elevated():
+            log("Administrator privileges are required to read a raw drive. "
+                "Restart YUMI as Administrator and try again.", "error")
+            return _finish_backup(1, "Administrator privileges required")
+
+        phys = f"\\\\.\\PhysicalDrive{device}" if str(device).isdigit() else device
+        log(f"Backing up {phys} to {img_path} ...")
+        log("This is a full raw copy of the whole drive - it can take a "
+            "while for large drives, and the file will end up the same "
+            "size as the drive (not just the data actually used on it).")
+
+        tracker.transition(JobPhase.PREPARING, "Preparing raw read and staging output")
+        tracker.register_temp(Path(img_path))
+        tracker.transition(JobPhase.EXECUTING, f"Streaming {phys} to {img_path}")
+        rc, copied, src_hash = _raw_block_copy(
+            phys, img_path, q, cap_bytes=total_bytes,
+            label_prefix="Backing up", compute_hash=verify,
+            cancel_event=cancel_event,
+        )
+        tracker.source_sha256 = src_hash or ""
+        if rc == 2:
+            log("Backup cancelled - the partial image file has been removed.", "warn")
+            tracker.cleanup_temps()
+            return _finish_backup(2, "Cancelled during copy")
+        if rc == 0 and verify:
+            tracker.transition(JobPhase.VERIFYING, "Re-reading backup image for independent verification")
+            log("Verifying backup - re-reading the image file and comparing "
+                "against the drive ...")
+            match = _verify_raw_copy(img_path, src_hash, copied, q,
+                                     label_prefix="Verifying",
+                                     cancel_event=cancel_event)
+            if match is None:
+                log("Verification cancelled - the backup copy itself did "
+                    "complete, it just hasn't been checked against the "
+                    "drive.", "warn")
+                return _finish_backup(2, "Verification cancelled")
+            if not match:
+                rc = 1
+            else:
+                tracker.verified_sha256 = src_hash or ""
+        if rc == 0:
+            log(f"Backup complete: {img_path}", "success")
+        return _finish_backup(rc)
+
+    # Linux
+    if not shutil.which("dd"):
+        log("dd not found on this system (normally part of coreutils, "
+            "installed on virtually every Linux distro by default) - "
+            "cannot back up.", "error")
+        return _finish_backup(1, "dd missing")
+    qdev = json.dumps(device)
+    qimg = json.dumps(img_path)
+    verify_block = ""
+    if verify:
+        verify_block = f"""\
+echo "Verifying backup - re-reading the drive and image file and comparing ..."
+HASH_SRC=$(sha256sum {qdev} | cut -d' ' -f1)
+HASH_DST=$(sha256sum {qimg} | cut -d' ' -f1)
+if [ "$HASH_SRC" = "$HASH_DST" ]; then
+    echo "Verification passed - written data matches the source."
+else
+    echo "ERROR: Verification FAILED - the backup image does not match the drive. The copy may be corrupt; try again, ideally with a different cable/port, or check the drive for errors." >&2
+    exit 1
+fi
+"""
+    script = f"""\
+set -uo pipefail
+echo "Backing up {device} to {img_path} ..."
+echo "This is a full raw copy of the whole drive - it can take a while for"
+echo "large drives, and the file will end up the same size as the drive"
+echo "(not just the data actually used on it)."
+dd if={qdev} of={qimg} bs=4M conv=fsync status=progress
+{verify_block}echo "Backup complete."
+"""
+    tracker.transition(JobPhase.EXECUTING, f"dd backup of {device} to {img_path}")
+    rc = sudo_script(script, q, _make_dd_progress_callback(q, total_bytes, "Backing up"))
+    if rc == 0:
+        log(f"Backup complete: {img_path}", "success")
+    else:
+        log(f"Backup failed (exit {rc}).", "error")
+    _finish_backup(rc)
+
+
+
+# ── Flash ISO/IMG → whole drive (dedicated path) ─────────────────────────────
+# Locking and dismounting volumes isn't enough on Windows: a partition without
+# a drive letter (like a Ventoy stick's EFI partition) stays mounted and blocks
+# writes, and removable disks can't be taken offline. So this does what
+# raw-image writers do in practice: wipe the
+# partition table first (`diskpart clean`), so there are NO volumes left to
+# lock, dismount or offline - fixed or removable alike - then write the image
+# through a single identity-verified handle, padding the final chunk to the
+# sector size and checking every write was complete.
+
+_FLASH_BLOCK = 4 * 1024 * 1024
+_FLASH_ALIGN = 4096          # multiple of both 512- and 4096-byte sectors
+
+
+def _diskpart_clean_disk(disk_num, q: queue.Queue, attempts: int = 3) -> int:
+    """`diskpart clean` the disk (removes the partition table and so every
+    volume on it), clearing the disk-level read-only flag first. Retries on
+    the transient 'drive not ready' HRESULT that USB readers often return
+    right after being selected. Returns 0 on success."""
+    lines = [f"select disk {disk_num}", "attributes disk clear readonly",
+             "clean", "exit"]
+    rc = 1
+    for attempt in range(1, attempts + 1):
+        fd, tmp_path = tempfile.mkstemp(suffix=".txt", prefix="yumiclean-")
+        try:
+            with os.fdopen(fd, "w", newline="") as f_:
+                f_.write("\r\n".join(lines) + "\r\n")
+            proc = _run(["diskpart", "/S", tmp_path], capture_output=True,
+                        text=True, timeout=120)
+            rc = proc.returncode
+        except Exception as exc:
+            q.put({"type": "log", "text": f"diskpart failed to run: {exc}"})
+            rc = 1
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                ignored()
+        if rc == 0:
+            return 0
+        msg, retry = _diskpart_rc_hint(rc)
+        q.put({"type": "log", "text": msg})
+        if not retry or attempt == attempts:
+            break
+        time.sleep(2.0)
+    return rc
+
+
+def _flash_write_image(h, img_path: str, img_bytes: int, disk_bytes: int,
+                       q: queue.Queue, cancel_event=None
+                       ) -> Tuple[int, int, Optional[str]]:
+    """Write img_path to the start of the raw disk handle `h`.
+    Returns (rc, bytes_of_image_written, sha256_hex); rc 0 ok, 1 error,
+    2 cancelled. Unlike _raw_block_copy this pads the final chunk with zeros
+    up to the sector size (WriteFile on a raw disk rejects unaligned
+    lengths, which broke any image whose size isn't a multiple of the sector
+    size) and treats a short write as an error."""
+    hasher = hashlib.sha256()
+    copied = 0
+    start_t = time.time()
+    last_pct = -1
+    try:
+        h.seek(0)
+        with open(img_path, "rb", buffering=0) as f:
+            while copied < img_bytes:
+                if cancel_event is not None and cancel_event.is_set():
+                    h.flush()
+                    q.put({"type": "log", "text": "Flashing cancelled by user."})
+                    return 2, copied, None
+                chunk = f.read(min(_FLASH_BLOCK, img_bytes - copied))
+                if not chunk:
+                    raise OSError(f"image ended early at {copied} of {img_bytes} bytes")
+                hasher.update(chunk)
+                real = len(chunk)
+                pad = (-real) % _FLASH_ALIGN
+                if pad and disk_bytes and copied + real + pad > disk_bytes:
+                    pad = (-real) % 512      # image runs right up to the end of the disk
+                data = chunk + b"\0" * pad if pad else chunk
+                wrote = h.write(data)
+                if wrote != len(data):
+                    raise OSError(f"short write ({wrote} of {len(data)} bytes) at offset {copied}")
+                copied += real
+                pct, label = _copy_progress_label(copied, img_bytes,
+                                                  time.time() - start_t, "Flashing")
+                if pct != last_pct:
+                    last_pct = pct
+                    q.put({"type": "progress", "pct": pct, "label": label})
+        h.flush()
+    except Exception as exc:
+        q.put({"type": "error", "text": f"Flashing failed at {copied // (1024 * 1024)} MB: {exc}"})
+        return 1, copied, None
+    return 0, copied, hasher.hexdigest()
+
+
+def _flash_verify(phys: str, img_bytes: int, disk_bytes: int, expected_hex: str,
+                  q: queue.Queue, cancel_event=None) -> Optional[bool]:
+    """Read the image's byte range back through a SEPARATE read handle and
+    compare hashes. Reads are rounded up to the sector size (and capped at
+    the disk end) so a raw-disk read never gets an unaligned length."""
+    hasher = hashlib.sha256()
+    done = 0
+    start_t = time.time()
+    last_pct = -1
+    try:
+        with _Win32RawHandle(phys, writable=False) as r:
+            while done < img_bytes:
+                if cancel_event is not None and cancel_event.is_set():
+                    q.put({"type": "log", "text": "Verification cancelled by user."})
+                    return None
+                need = min(_FLASH_BLOCK, img_bytes - done)
+                to_read = need + ((-need) % _FLASH_ALIGN)
+                if disk_bytes:
+                    to_read = max(need, min(to_read, disk_bytes - done))
+                chunk = r.read(to_read)
+                if len(chunk) < need:
+                    q.put({"type": "error", "text": f"Verification read came back short at {done} bytes."})
+                    return False
+                hasher.update(chunk[:need])
+                done += need
+                pct, label = _copy_progress_label(done, img_bytes,
+                                                  time.time() - start_t, "Verifying")
+                if pct != last_pct:
+                    last_pct = pct
+                    q.put({"type": "progress", "pct": pct, "label": label})
+    except Exception as exc:
+        q.put({"type": "error", "text": f"Verification failed: {exc}"})
+        return False
+    if hasher.hexdigest() == expected_hex:
+        q.put({"type": "log", "text": "Verification passed - written data matches the image."})
+        return True
+    q.put({"type": "error",
+           "text": "Verification FAILED - the drive does not match the image. Try again, "
+                   "ideally with a different cable/port, or check the drive for errors."})
+    return False
+
+
+def _flash_linux_script(device: str, img_path: str, img_bytes: int, verify: bool) -> str:
+    """Bash for flashing one image onto a whole disk. Every step is checked
+    explicitly: the old shared restore script ran without `set -e` and ended
+    on an `echo`, so a failed `dd` (e.g. "Device or resource busy") still
+    exited 0 and the app reported success."""
+    qdev = shlex.quote(device)
+    qimg = shlex.quote(img_path)
+    verify_block = ""
+    if verify:
+        verify_block = f"""
+echo "@@PHASE verify"
+echo "Verifying - re-reading the drive and comparing against the image ..."
+blockdev --flushbufs "$DEV" 2>/dev/null || true      # drop cached blocks so we really read the media
+dd if="$DEV" bs=4M iflag=count_bytes count="$SIZE" status=progress | cmp -n "$SIZE" - "$IMG"
+VRC=("${{PIPESTATUS[@]}}")      # capture immediately - the next command resets PIPESTATUS
+if [ "${{VRC[0]}}" -ne 0 ] || [ "${{VRC[1]}}" -ne 0 ]; then
+    fail "Verification FAILED - the drive does not match the image. Try again, ideally with a different cable/port, or check the drive for errors."
+fi
+echo "Verification passed - written data matches the image."
+"""
+    return f"""\
+set -uo pipefail
+DEV={qdev}
+IMG={qimg}
+SIZE={int(img_bytes)}
+fail() {{ echo "ERROR: $*" >&2; exit 1; }}
+
+[ -b "$DEV" ] || fail "$DEV is not a block device."
+[ "$(lsblk -dnro TYPE "$DEV" 2>/dev/null)" = "disk" ] || fail "$DEV is not a whole disk (it looks like a partition). Select the drive itself."
+[ -r "$IMG" ] || fail "Can't read the image file: $IMG"
+DEVSIZE=$(blockdev --getsize64 "$DEV" 2>/dev/null || echo 0)
+if [ "$DEVSIZE" -gt 0 ] && [ "$SIZE" -gt "$DEVSIZE" ]; then
+    fail "The image ($SIZE bytes) is larger than the drive ($DEVSIZE bytes)."
+fi
+
+echo "Releasing $DEV ..."
+for ATTEMPT in 1 2 3; do
+    MOUNTED=$(lsblk -nrpo NAME,MOUNTPOINT "$DEV" 2>/dev/null | awk 'NF>=2 && $2 != "" {{print $1}}')
+    [ -z "$MOUNTED" ] && break
+    for PART in $MOUNTED; do umount "$PART" 2>/dev/null || true; done
+    sleep 1
+done
+STILL=$(lsblk -nrpo NAME,MOUNTPOINT "$DEV" 2>/dev/null | awk 'NF>=2 && $2 != "" {{print $1" -> "$2}}')
+if [ -n "$STILL" ]; then
+    echo "$STILL" >&2
+    fail "Couldn't unmount everything on $DEV. Close file managers, terminals and programs using the drive, then try again."
+fi
+
+if command -v wipefs >/dev/null 2>&1; then
+    # Clears old partition-table signatures, including a GPT backup header at the
+    # END of the disk, which otherwise confuses the kernel after the new image lands.
+    wipefs -a "$DEV" >/dev/null 2>&1 || echo "Note: couldn't clear old signatures (continuing)."
+fi
+
+echo "@@PHASE write"
+echo "Flashing $IMG to $DEV ..."
+echo "WARNING: EVERYTHING ON THE DESTINATION DISK WILL BE ERASED, INCLUDING ANY OTHER PARTITIONS ON IT."
+# oflag=direct bypasses the page cache, so the progress bar reflects the real
+# transfer rate instead of racing ahead and then stalling in sync.
+dd if="$IMG" of="$DEV" bs=4M oflag=direct conv=fsync status=progress
+DD_RC=$?
+if [ "$DD_RC" -ne 0 ]; then
+    echo "Direct write failed (exit $DD_RC); retrying without O_DIRECT ..."
+    dd if="$IMG" of="$DEV" bs=4M conv=fsync status=progress
+    DD_RC=$?
+fi
+[ "$DD_RC" -eq 0 ] || fail "dd failed (exit $DD_RC) - the drive may be partially written."
+
+sync
+blockdev --flushbufs "$DEV" 2>/dev/null || true
+udevadm settle 2>/dev/null || true
+blockdev --rereadpt "$DEV" 2>/dev/null || partprobe "$DEV" 2>/dev/null || true
+{verify_block}
+echo "Flash complete."
+exit 0
+"""
+
+
+def _run_flash_image_linux(body: dict, q: queue.Queue):
+    device    = body.get("device", "")
+    img_path  = body.get("imgPath", "")
+    img_bytes = int(body.get("totalBytes", 0) or 0)
+    verify    = bool(body.get("verify", False))
+
+    def fail(msg):
+        q.put({"type": "error", "text": msg})
+        q.put({"type": "done", "rc": 1})
+
+    if not str(device).startswith("/dev/") or not img_path:
+        return fail("Missing image file or destination drive.")
+    if _device_is_boot_backing(device):
+        return fail(f"{device} is the drive this system is running from - refusing to touch it.")
+    if _guard_job_target(body, q, device=device, erase=True) is None:
+        return
+    if not Path(img_path).is_file():
+        return fail(f"Image file not found: {img_path}")
+    for tool in ("dd", "lsblk", "blockdev"):
+        if not shutil.which(tool):
+            return fail(f"{tool} not found on this system - cannot flash.")
+    if verify and not shutil.which("cmp"):
+        return fail("cmp not found on this system - turn off \"Verify\" or install diffutils.")
+    try:
+        img_bytes = img_bytes or os.path.getsize(img_path)
+    except OSError as exc:
+        return fail(f"Couldn't read {img_path}: {exc}")
+
+    # One callback that follows the script's "@@PHASE" markers so the same dd
+    # progress lines are labelled "Flashing" during the write and "Verifying"
+    # during the read-back.
+    cbs = {"write": _make_dd_progress_callback(q, img_bytes, "Flashing"),
+           "verify": _make_dd_progress_callback(q, img_bytes, "Verifying")}
+    phase = ["write"]
+
+    def line_cb(line: str):
+        if line.startswith("@@PHASE "):
+            phase[0] = line.split(None, 1)[1].strip()
+            return
+        if line.startswith("ERROR:"):
+            q.put({"type": "error", "text": line[6:].strip()})
+            return
+        cbs.get(phase[0], cbs["write"])(line)
+
+    rc = sudo_script(_inject_linux_guard(
+        _flash_linux_script(device, img_path, img_bytes, verify),
+        device, body.get("fingerprint")), q, line_cb)
+    if rc == 0:
+        q.put({"type": "success", "text": "Flash complete. The drive is safe to remove once "
+                                          "your desktop finishes mounting it."})
+    elif rc != 1:
+        q.put({"type": "error", "text": f"Flash failed (exit {rc})."})
+    q.put({"type": "done", "rc": rc})
+
+
+_FLASH_COMPRESSED_EXTS = (".xz", ".gz", ".zst", ".zstd")
+
+
+def _flash_open_decompressor(raw, low_name: str):
+    """(readable, cleanup) that yields the unpacked bytes of the already-open
+    compressed file `raw`. Reading from `raw` ourselves keeps raw.tell() usable
+    as a progress meter for every format."""
+    if low_name.endswith(".xz"):
+        import lzma
+        f = lzma.LZMAFile(raw, "rb")
+        return f, f.close
+    if low_name.endswith(".gz"):
+        import gzip
+        f = gzip.GzipFile(fileobj=raw, mode="rb")
+        return f, f.close
+    try:
+        import zstandard  # type: ignore
+        rd = zstandard.ZstdDecompressor().stream_reader(raw)
+        return rd, rd.close
+    except ImportError:
+        pass
+    exe = shutil.which("zstd")
+    if not exe:
+        for cand in (BASE_DIR / "YUMI4Windows" / "tools" / "zstd.exe", BASE_DIR / "zstd.exe"):
+            if cand.is_file():
+                exe = str(cand)
+                break
+    if not exe:
+        raise RuntimeError("Unpacking .zst needs the 'zstandard' Python module "
+                           "(pip install zstandard) or zstd.exe next to YUMI Py.")
+    proc = _popen([exe, "-dc"], stdin=raw, stdout=subprocess.PIPE)
+
+    def _close():
+        try:
+            proc.stdout.close()
+        finally:
+            proc.wait()
+    return proc.stdout, _close
+
+
+def _flash_unpack(src: str, tmp_dir: str, limit_bytes: int, q: queue.Queue,
+                  cancel_event=None) -> Tuple[int, str, int]:
+    """Decompress a .xz/.gz/.zst image into tmp_dir. Returns (rc, path, bytes):
+    rc 0 ok, 1 error, 2 cancelled. Stops early with an error once the
+    unpacked size passes limit_bytes (when > 0), so an image that can't fit
+    the drive doesn't fill the disk first."""
+    out = os.path.join(tmp_dir, "image.img")
+    done = 0
+    start_t = time.time()
+    last_pct = -1
+    close = None
+    try:
+        total_c = os.path.getsize(src)
+        with open(src, "rb", buffering=0) as raw, open(out, "wb") as dst:
+            dec, close = _flash_open_decompressor(raw, src.lower())
+            try:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        q.put({"type": "log", "text": "Cancelled while unpacking - the drive was not touched."})
+                        return 2, out, done
+                    buf = dec.read(_FLASH_BLOCK)
+                    if not buf:
+                        break
+                    dst.write(buf)
+                    done += len(buf)
+                    if limit_bytes and done > limit_bytes:
+                        q.put({"type": "error",
+                               "text": "The unpacked image is larger than the drive "
+                                       f"({limit_bytes / 1024**3:.2f} GB). Choose a larger drive."})
+                        return 1, out, done
+                    # Progress by compressed bytes consumed (unpacked size isn't known up front).
+                    try:
+                        pct = min(99, int(raw.tell() * 100 / total_c)) if total_c else 0
+                    except Exception:
+                        pct = 0
+                    if pct != last_pct:
+                        last_pct = pct
+                        q.put({"type": "progress", "pct": pct,
+                               "label": f"Unpacking {done // (1024 * 1024)} MB"})
+            finally:
+                try:
+                    close()
+                except Exception:
+                    ignored()
+    except RuntimeError as exc:
+        q.put({"type": "error", "text": str(exc)})
+        return 1, out, done
+    except OSError as exc:
+        if getattr(exc, "errno", None) == 28 or isinstance(exc, FileNotFoundError):   # ENOSPC / missing
+            q.put({"type": "error", "text": f"Couldn't unpack the image: {exc}. It needs free "
+                                            "space on this computer equal to the unpacked image."})
+        else:   # e.g. gzip.BadGzipFile is an OSError subclass
+            q.put({"type": "error", "text": f"This file is damaged or isn't a valid compressed image: {exc}"})
+        return 1, out, done
+    except Exception as exc:      # lzma.LZMAError, zstandard.ZstdError, EOFError, gzip BadGzipFile ...
+        q.put({"type": "error", "text": f"This file is damaged or isn't a valid compressed image: {exc}"})
+        return 1, out, done
+    if done == 0:
+        q.put({"type": "error", "text": "The compressed file unpacked to nothing - it may be damaged or "
+                                        "not a compressed image."})
+        return 1, out, done
+    return 0, out, done
+
+
+def run_flash_image(body: dict, q: queue.Queue):
+    """Flash an .iso/.img (or .xz/.gz/.zst-compressed one) onto a whole physical drive.
+    A compressed image is first unpacked to a temporary file, then flashed and
+    verified like any other image; the drive is not touched until the unpack
+    has fully succeeded."""
+    src = str(body.get("imgPath", "") or "")
+    if not src.lower().endswith(_FLASH_COMPRESSED_EXTS):
+        return _run_flash_image_inner(body, q)
+    if not Path(src).is_file():
+        q.put({"type": "error", "text": f"Image file not found: {src}"})
+        q.put({"type": "done", "rc": 1})
+        return
+    tmp_dir = tempfile.mkdtemp(prefix="yumi-unpack-")
+    try:
+        q.put({"type": "log", "text": f"Unpacking {os.path.basename(src)} before writing ..."})
+        rc, out, size = _flash_unpack(src, tmp_dir, int(body.get("driveBytes", 0) or 0),
+                                         q, body.get("cancel_event"))
+        if rc != 0:
+            q.put({"type": "done", "rc": rc})
+            return
+        if size <= 0:
+            q.put({"type": "error", "text": "The compressed file unpacked to nothing."})
+            q.put({"type": "done", "rc": 1})
+            return
+        q.put({"type": "log", "text": f"Unpacked: {size / 1024**3:.2f} GB."})
+        b = dict(body, imgPath=out, totalBytes=size,
+                 imageName=body.get("imageName") or os.path.basename(src))
+        return _run_flash_image_inner(b, q)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _run_flash_image_inner(body: dict, q: queue.Queue):
+    """Flash an .iso/.img byte-for-byte onto a whole physical drive.
+    Windows and Linux each have a dedicated path."""
+    if not IS_WINDOWS:
+        return _run_flash_image_linux(body, q)
+
+    device       = body.get("device", "")
+    img_path     = body.get("imgPath", "")
+    img_bytes    = int(body.get("totalBytes", 0) or 0)
+    drive_bytes  = int(body.get("driveBytes", 0) or 0)
+    verify       = bool(body.get("verify", True))
+    dry_run      = bool(body.get("dry_run", False))
+    cancel_event = body.get("cancel_event")
+    expected_serial = body.get("expectedSerial", "")
+
+    def log(msg, typ="log"):
+        q.put({"type": typ, "text": msg})
+
+    tracker = JobTracker(
+        "flash_image",
+        q,
+        target=f"{img_path} -> Disk {device}",
+        dry_run=dry_run,
+        cancel_event=cancel_event,
+    )
+
+    def fail(msg, rc_val: int = 1):
+        if rc_val == 2:
+            log(msg, "warn")
+            tracker.transition(JobPhase.CANCELLED, msg)
+        else:
+            log(msg, "error")
+            log(recovery_guidance("flash_image", "failed", details=msg,
+                                  irreversible_reached=tracker.irreversible_reached), "warn")
+            tracker.transition(JobPhase.FAILED, msg)
+        q.put({"type": "done", "rc": rc_val})
+
+    tracker.transition(JobPhase.VALIDATING, "Validating source image, destination identity, and capacity")
+    if cancel_event is not None and cancel_event.is_set():
+        return fail("Cancelled before execution.", rc_val=2)
+
+    if not str(device).isdigit() or not img_path:
+        return fail("Missing image file or destination drive.")
+    if not Path(img_path).is_file():
+        return fail(f"Image file not found: {img_path}")
+    if not is_elevated():
+        return fail("Administrator privileges are required to write to a raw "
+                    "drive. Restart YUMI as Administrator and try again.")
+    try:
+        img_bytes = img_bytes or os.path.getsize(img_path)
+    except OSError as exc:
+        return fail(f"Couldn't read {img_path}: {exc}")
+
+    disk_num = int(device)
+    phys = f"\\\\.\\PhysicalDrive{disk_num}"
+
+    live_fp = _guard_job_target(body, q, disk_num=disk_num, erase=True)
+    if live_fp is None:
+        return fail("Target disk identity or protection check failed.")
+    eff_drive_bytes = int(live_fp.get("size") or drive_bytes or 0)
+    if eff_drive_bytes:
+        cap_ok, cap_msg = validate_device_capacity(
+            img_bytes, eff_drive_bytes, min_target_bytes=16 * 1024 * 1024, operation="Flash Image"
+        )
+        if not cap_ok:
+            return fail(cap_msg)
+
+    if dry_run:
+        plan = [
+            f"Target: {_describe_target(live_fp)}",
+            f"Source image: {img_path} ({img_bytes} bytes)",
+            f"Clear partition table via diskpart clean, open {phys}, stream raw blocks",
+            f"Independent SHA-256 read-back verification: {verify}",
+        ]
+        q.put({"type": "dry_run", "operation": "flash_image", "recoverable": False, "plan": plan})
+        for ln in plan:
+            log(f"[DRY RUN] {ln}")
+        log(recovery_guidance("flash_image", "dry_run"))
+        tracker.transition(JobPhase.COMPLETED, "Dry-run validated")
+        q.put({"type": "done", "rc": 0})
+        return
+
+    log(f"Flash target: {_describe_target(live_fp)}")
+    log(f"Flashing {img_path} to {phys} ...")
+    log("WARNING: EVERYTHING ON THE DESTINATION DISK WILL BE ERASED, INCLUDING ANY OTHER PARTITIONS ON IT.", "warn")
+
+    tracker.transition(JobPhase.PREPARING, "Reconfirming disk before clearing partition table")
+    if _guard_job_target(body, q, disk_num=disk_num, erase=True) is None:
+        return fail("Pre-clean physical disk reconfirmation failed.")
+
+    tracker.mark_irreversible()
+    log(f"Clearing the partition table on Disk {disk_num} so Windows releases it ...")
+    if _diskpart_clean_disk(disk_num, q) != 0:
+        return fail(f"Could not clear Disk {disk_num} with diskpart. Close Explorer "
+                    "windows or programs using the drive, then try again.")
+    time.sleep(1.5)   # let PnP/volume manager settle after the clean
+
+    # 3. Open ONE write handle and re-verify identity through it.
+    handle, reason = None, ""
+    for _ in range(6):
+        handle, reason = _open_and_verify_raw_disk_handle(
+            disk_num, expected_serial, eff_drive_bytes / (1024 ** 3) if eff_drive_bytes else 0, q)
+        if handle is not None:
+            break
+        if "no longer matches" in reason or "appears to have shifted" in reason:
+            break
+        time.sleep(1.0)
+    if handle is None:
+        return fail(reason or f"Could not open Disk {disk_num} for writing.")
+
+    rc = 1
+    try:
+        disk_len = _handle_query_length(handle) or eff_drive_bytes
+        cap_ok, cap_msg = validate_device_capacity(
+            img_bytes, disk_len, operation="Flash Image"
+        )
+        if not cap_ok:
+            return fail(cap_msg)
+        tracker.transition(JobPhase.EXECUTING, f"Streaming {img_path} to {phys}")
+        rc, copied, src_hash = _flash_write_image(
+            handle, img_path, img_bytes, disk_len, q, cancel_event)
+        tracker.source_sha256 = src_hash or ""
+        if rc == 2:
+            log("Flash cancelled - the drive now holds a partial image, not its "
+                "original contents. Flash again to completion, or use Wipe & "
+                "Format, before relying on this drive.", "warn")
+        elif rc == 0 and verify:
+            tracker.transition(JobPhase.VERIFYING, "Independent read-back verification against image hash")
+            log("Verifying - re-reading the drive and comparing against the image ...")
+            ok = _flash_verify(phys, img_bytes, disk_len, src_hash, q, cancel_event)
+            if ok is None:
+                log("Verification cancelled - the flash itself completed, it just "
+                    "hasn't been checked.", "warn")
+                rc = 2
+            elif not ok:
+                rc = 1
+            else:
+                tracker.verified_sha256 = src_hash or ""
+    finally:
+        try:
+            handle.close()
+        except Exception:
+            ignored()
+
+    if rc == 0 and body.get("freshSignature"):
+        log("Giving the drive a new disk ID so Windows doesn't confuse it with the original ...")
+        try:
+            _diskpart_regenerate_disk_signature(disk_num, q)
+        except Exception as exc:
+            log(f"Couldn't assign a new disk ID: {exc}", "warn")
+
+    if rc != 2:
+        # Make Windows notice the new partition layout right now.
+        try:
+            with _Win32RawHandle(phys, writable=False) as h2:
+                h2.ioctl(_IOCTL_DISK_UPDATE_PROPERTIES)
+        except Exception:
+            ignored()
+    if rc == 0:
+        log("Flash complete. If Windows offers to format the drive, choose Cancel "
+            "- that's just Windows not recognising the image's filesystem.", "success")
+        tracker.transition(JobPhase.COMPLETED, "Flash completed and verified")
+    elif rc == 2:
+        tracker.transition(JobPhase.CANCELLED, "Flash or verification cancelled")
+    else:
+        log(recovery_guidance("flash_image", "failed", irreversible_reached=tracker.irreversible_reached), "warn")
+        tracker.transition(JobPhase.FAILED, f"Flash failed (rc={rc})")
+    q.put({"type": "done", "rc": rc})
+
+
+def run_clone_drive(body: dict, q: queue.Queue):
+    """Clone one physical drive directly onto another."""
+    src_device   = body.get("srcDevice", "")
+    dst_device   = body.get("dstDevice", "")
+    src_bytes    = int(body.get("srcBytes", 0) or 0)
+    dst_bytes    = int(body.get("dstBytes", 0) or 0)
+    verify       = bool(body.get("verify", True))
+    dry_run      = bool(body.get("dry_run", False))
+    cancel_event = body.get("cancel_event")
+
+    def log(msg, typ="log"):
+        q.put({"type": typ, "text": msg})
+
+    tracker = JobTracker(
+        "clone_drive",
+        q,
+        target=f"{src_device} -> {dst_device}",
+        dry_run=dry_run,
+        cancel_event=cancel_event,
+    )
+
+    def _finish_clone(rc_val: int, err_msg: str = ""):
+        if rc_val == 0:
+            tracker.transition(JobPhase.COMPLETED, err_msg or "Clone completed")
+        elif rc_val == 2:
+            tracker.transition(JobPhase.CANCELLED, err_msg or "Clone cancelled")
+        else:
+            log(recovery_guidance("clone_drive", "failed", details=err_msg,
+                                  irreversible_reached=tracker.irreversible_reached), "warn")
+            tracker.transition(JobPhase.FAILED, err_msg or f"Clone failed (rc={rc_val})")
+        q.put({"type": "done", "rc": rc_val})
+
+    tracker.transition(JobPhase.VALIDATING, "Validating clone source, destination, and capacity")
+    if cancel_event is not None and cancel_event.is_set():
+        return _finish_clone(2, "Cancelled before start")
+
+    if not src_device or not dst_device:
+        log("Missing source or destination drive.", "error")
+        return _finish_clone(1, "Missing source or destination drive")
+
+    if body.get("dstBlocked"):
+        log(body["dstBlocked"] + " Nothing was changed.", "error")
+        return _finish_clone(1, body["dstBlocked"])
+
+    dst_fp = _guard_job_target(
+        body, q, key="dstFingerprint",
+        device="" if IS_WINDOWS else dst_device,
+        disk_num=dst_device if (IS_WINDOWS and str(dst_device).isdigit()) else None,
+        erase=True,
+    )
+    if dst_fp is None:
+        return _finish_clone(1, "Destination identity or protection check failed")
+
+    if src_bytes and dst_bytes and src_bytes > dst_bytes and not body.get("allowTruncate"):
+        cap_ok, cap_msg = validate_device_capacity(src_bytes, dst_bytes, operation="Clone Drive")
+        if not cap_ok:
+            log(cap_msg + " Pass allowTruncate=True to cap copy to destination size.", "error")
+            return _finish_clone(1, cap_msg)
+
+    cap_bytes = min(src_bytes, dst_bytes) if (src_bytes and dst_bytes) else (dst_bytes or src_bytes)
+
+    if dry_run:
+        plan = [
+            f"Source: {src_device} ({src_bytes} bytes)",
+            f"Destination: {_describe_target(dst_fp)} (cap_bytes={cap_bytes})",
+            f"Independent SHA-256 read-back verification: {verify}",
+        ]
+        q.put({"type": "dry_run", "operation": "clone_drive", "recoverable": False, "plan": plan})
+        for ln in plan:
+            log(f"[DRY RUN] {ln}")
+        log(recovery_guidance("clone_drive", "dry_run"))
+        return _finish_clone(0, "Dry-run validated")
+
+    if IS_WINDOWS:
+        if not is_elevated():
+            log("Administrator privileges are required for raw drive "
+                "access. Restart YUMI as Administrator and try again.", "error")
+            q.put({"type": "done", "rc": 1}); return
+
+        src_phys = f"\\\\.\\PhysicalDrive{src_device}" if str(src_device).isdigit() else src_device
+        dst_phys = f"\\\\.\\PhysicalDrive{dst_device}" if str(dst_device).isdigit() else dst_device
+        log(f"Cloning {src_phys} to {dst_phys} ...")
+        log("WARNING: EVERYTHING ON THE DESTINATION DISK WILL BE ERASED, INCLUDING ANY OTHER PARTITIONS ON IT.", "warn")
+
+        # Some drives end up flagged read-only at the disk level (previous
+        # tool, card-reader driver, Group Policy, etc.) - clearing it is a
+        # no-op if it wasn't set, but is required if it was, or every write
+        # below fails with "Access is denied" no matter what else is done.
+        if str(dst_device).isdigit():
+            _diskpart_clear_readonly(dst_device, q)
+            # Remove the destination's whole partition table first, like Write
+            # image: every partition (hidden ones too) and the GPT backup header
+            # at the end, so nothing survives past a smaller source's copy and no
+            # mounted volume can block the write.
+            log(f"Clearing the partition table on Disk {dst_device} ...")
+            if _diskpart_clean_disk(dst_device, q) != 0:
+                log(f"Could not clear Disk {dst_device} with diskpart. Close Explorer "
+                    "windows or programs using that drive, then try again. Nothing was "
+                    "copied.", "error")
+                q.put({"type": "done", "rc": 1}); return
+            time.sleep(1.5)
+
+        # Same raw-write access problem as restore - fixed disks and
+        # removable USB drives need different fixes (see
+        # _prepare_disk_for_raw_write). After the clean there are no volumes,
+        # so no letters are passed: letters from the drive scan could belong
+        # to another drive by now.
+        dst_removable = bool(body.get("dstRemovable", True))
+        token = _prepare_disk_for_raw_write(dst_device, [], dst_removable, q)
+
+        if str(dst_device).isdigit():
+            _ok, _why, _ = _check_target(_physical_fp(body.get("dstFingerprint")),
+                                         disk_num=dst_device, erase=False)
+            if not _ok:
+                _release_disk_after_raw_write(token, q)
+                log(_why, "error")
+                q.put({"type": "done", "rc": 1}); return
+
+        # Last-second re-check, mirroring restore's/prepare's pattern.
+        expected_serial = body.get("expectedSerial", "")
+        if expected_serial and str(dst_device).isdigit():
+            identity = _windows_disk_identity_by_index(int(dst_device))
+            if identity is None:
+                _release_disk_after_raw_write(token, q)
+                log(f"Could not re-verify Disk {dst_device} right before "
+                    f"writing. Refusing to proceed for safety.", "error")
+                q.put({"type": "done", "rc": 1}); return
+            if identity["serial"] and identity["serial"] != expected_serial:
+                _release_disk_after_raw_write(token, q)
+                log(f"Disk {dst_device}'s serial number no longer matches "
+                    f"the destination drive you confirmed - the disk "
+                    f"numbering has shifted. Refresh the drive list and "
+                    f"try again.", "error")
+                q.put({"type": "done", "rc": 1}); return
+
+        try:
+            tracker.mark_irreversible()
+            tracker.transition(JobPhase.EXECUTING, f"Cloning {src_phys} -> {dst_phys}")
+            rc, copied, src_hash = _raw_block_copy(
+                src_phys, dst_phys, q, cap_bytes=cap_bytes,
+                label_prefix="Cloning", compute_hash=verify,
+                cancel_event=cancel_event,
+            )
+            tracker.source_sha256 = src_hash or ""
+            if rc == 2:
+                log("Clone cancelled - the destination drive is now in an "
+                    "inconsistent state (a partial write, not its original "
+                    "contents). Run Clone again to completion, or use "
+                    "Wipe & Format, before relying on this drive.", "warn")
+            elif rc == 0 and verify:
+                tracker.transition(JobPhase.VERIFYING, "Independent read-back verification of cloned drive")
+                log("Verifying clone - re-reading the destination drive and "
+                    "comparing against the source ...")
+                match = _verify_raw_copy(dst_phys, src_hash, copied, q,
+                                         label_prefix="Verifying",
+                                         cancel_event=cancel_event)
+                if match is None:
+                    log("Verification cancelled - the clone copy itself did "
+                        "complete, it just hasn't been checked against the "
+                        "source.", "warn")
+                    rc = 2
+                elif not match:
+                    rc = 1
+                else:
+                    tracker.verified_sha256 = src_hash or ""
+            if rc != 2 and str(dst_device).isdigit():
+                log("Assigning a new disk signature to the destination "
+                    "drive to avoid a collision with the source drive ...")
+                _diskpart_regenerate_disk_signature(dst_device, q)
+        finally:
+            _release_disk_after_raw_write(token, q)
+
+        if rc == 0:
+            log("Clone complete.", "success")
+        return _finish_clone(rc)
+
+    # Linux
+    if not shutil.which("dd"):
+        log("dd not found on this system (normally part of coreutils, "
+            "installed on virtually every Linux distro by default) - "
+            "cannot clone.", "error")
+        q.put({"type": "done", "rc": 1}); return
+    qsrc = json.dumps(src_device)
+    qdst = json.dumps(dst_device)
+    BLOCK = 4 * 1024 * 1024
+    count_flag = f" count={cap_bytes // BLOCK}" if cap_bytes else ""
+    verify_block = ""
+    if verify:
+        # Hash only the range actually copied on both sides, so a smaller-
+        # than-source destination (already warned about separately) doesn't
+        # trivially "fail" verification for bytes that were never copied.
+        verify_block = f"""\
+echo "Verifying clone - re-reading the destination drive and comparing against the source ..."
+HASH_SRC=$(head -c {cap_bytes} {qsrc} | sha256sum | cut -d' ' -f1)
+HASH_DST=$(head -c {cap_bytes} {qdst} | sha256sum | cut -d' ' -f1)
+if [ "$HASH_SRC" = "$HASH_DST" ]; then
+    echo "Verification passed - written data matches the source."
+else
+    echo "ERROR: Verification FAILED - the destination does not match the source. The copy may be corrupt; try again, ideally with a different cable/port, or check the drive for errors." >&2
+    exit 1
+fi
+"""
+    script = f"""\
+set -uo pipefail
+fail() {{ echo "ERROR: $*" >&2; exit 1; }}
+[ "$(lsblk -dnro TYPE {qdst} 2>/dev/null)" = "disk" ] || fail "{dst_device} is not a whole disk."
+echo "Unmounting {dst_device} partitions ..."
+for ATTEMPT in 1 2 3; do
+    MOUNTED=$(lsblk -nrpo NAME,MOUNTPOINT {qdst} 2>/dev/null | awk 'NF>=2 && $2 != "" {{print $1}}')
+    [ -z "$MOUNTED" ] && break
+    for PART in $MOUNTED; do umount "$PART" 2>/dev/null || true; done
+    sleep 1
+done
+STILL=$(lsblk -nrpo NAME,MOUNTPOINT {qdst} 2>/dev/null | awk 'NF>=2 && $2 != "" {{print $1" -> "$2}}')
+[ -z "$STILL" ] || {{ echo "$STILL" >&2; fail "Couldn't unmount everything on {dst_device}. Close programs using it and try again. Nothing was copied."; }}
+# Clear every old partition table / signature, including a GPT backup header at
+# the end of the disk, so no old (hidden) partition survives past the copied range.
+if command -v wipefs >/dev/null 2>&1; then
+    wipefs -a {qdst} >/dev/null 2>&1 || echo "Note: couldn't clear old signatures (continuing)."
+fi
+echo "Cloning {src_device} to {dst_device} ..."
+echo "WARNING: EVERYTHING ON THE DESTINATION DISK WILL BE ERASED, INCLUDING ANY OTHER PARTITIONS ON IT."
+dd if={qsrc} of={qdst} bs=4M conv=fsync status=progress{count_flag}
+sync
+{verify_block}echo "Clone complete."
+"""
+    tracker.transition(JobPhase.PREPARING, "Preparing root clone script")
+    if _guard_job_target(body, q, key="dstFingerprint", device=dst_device, erase=True) is None:
+        return _finish_clone(1, "Pre-execution identity reconfirmation failed")
+    tracker.mark_irreversible()
+    tracker.transition(JobPhase.EXECUTING, f"Cloning {src_device} -> {dst_device}")
+    script = _inject_linux_guard(script, dst_device, body.get("dstFingerprint"))
+    rc = sudo_script(script, q, _make_dd_progress_callback(q, cap_bytes, "Cloning"))
+    if rc == 0:
+        log("Clone complete.", "success")
+    else:
+        log(f"Clone failed (exit {rc}).", "error")
+    _finish_clone(rc)
+
+
+# Everything defined here, for yumi_gui's star import (names a failed
+# optional import never bound are left out).
+__all__ = [_n for _n in (
+    '_format_eta',
+    '_TransferRate',
+    '_transfer_label',
+    '_fmt_size',
+    '_not_enough_space',
+    'FAT32_MAX_FILE_BYTES',
+    'FAT32_FS_NAMES',
+    '_dest_fs_type',
+    '_is_fat32_fs',
+    '_fat32_file_limit_error',
+    '_DD_BYTES_RE',
+    '_DD_PROGRESS_RE',
+    '_make_dd_progress_callback',
+    '_MKE2FS_STAGES',
+    '_MKE2FS_STAGE_RE',
+    '_make_persistence_progress_callback',
+    '_linux_mount_info',
+    '_NO_OWNER_FILESYSTEMS',
+    '_drive_writable_locks',
+    '_drive_writable_locks_guard',
+    '_get_drive_writable_lock',
+    '_ensure_drive_writable',
+    '_linux_disk_total_bytes',
+    '_windows_disk_total_bytes',
+    '_is_win_device_path',
+    '_FSCTL_LOCK_VOLUME',
+    '_FSCTL_DISMOUNT_VOLUME',
+    '_IOCTL_DISK_UPDATE_PROPERTIES',
+    '_open_copy_endpoint',
+    '_win32_lock_and_dismount_letter',
+    '_open_and_verify_raw_disk_handle',
+    '_DISKPART_HRESULT_HINTS',
+    '_diskpart_rc_hint',
+    '_diskpart_set_disk_offline',
+    '_prepare_disk_for_raw_write',
+    '_release_disk_after_raw_write',
+    '_diskpart_clear_readonly',
+    '_wait_for_disk_volume',
+    '_windows_disk_partition_style',
+    '_diskpart_regenerate_disk_signature',
+    '_win32_update_disk_properties',
+    '_copy_progress_label',
+    '_raw_block_copy',
+    '_verify_raw_copy',
+    'run_backup_drive',
+    '_FLASH_BLOCK',
+    '_FLASH_ALIGN',
+    '_diskpart_clean_disk',
+    '_flash_write_image',
+    '_flash_verify',
+    '_flash_linux_script',
+    '_run_flash_image_linux',
+    '_FLASH_COMPRESSED_EXTS',
+    '_flash_open_decompressor',
+    '_flash_unpack',
+    'run_flash_image',
+    '_run_flash_image_inner',
+    'run_clone_drive',
+) if _n in globals()]

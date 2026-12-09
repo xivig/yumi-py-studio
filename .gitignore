@@ -1,0 +1,35 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+
+# Virtual environments & build toolchains
+.venv/
+.venv-manylinux/
+.pybuild/
+.pybuild-manylinux/
+.build_staging/
+.docker-home/
+
+# Build outputs (Nuitka / PyInstaller)
+build/
+dist/
+*.dist/
+*.build/
+*.onefile-build/
+*.spec
+/*.exe
+yumi_py-*.exe
+
+# Fetched Ventoy archives (downloaded at build time by fetch_ventoy.py)
+YUMI4Windows/tools/ventoy-*-windows.zip
+YUMI4Linux/ventoy-*.tar.gz
+YUMI4Linux/ventoy-*/
+
+# Optional runtime / user-local artifacts
+PortableEMU/
+*.log
+.DS_Store
+Thumbs.db

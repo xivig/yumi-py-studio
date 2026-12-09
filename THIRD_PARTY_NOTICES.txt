@@ -1,0 +1,77 @@
+YUMI PY - THIRD-PARTY NOTICES
+
+YUMI Py includes or relies on the following third-party software. Each is used under its own license, which is not changed by
+YUMI Py's license (see YUMI-Copying.txt).
+
+INCLUDED IN THE YUMI PY PROGRAM FILE
+
+1. segno  (QR codes for the LAN Share "Phone access" panel)
+   Copyright (c) 2016 - 2025, Lars Heuer. BSD 3-Clause License. https://github.com/heuer/segno
+   Full text below.
+
+2. websockify  (LAN Share: connects the browser to the virtual machine's display)
+   Copyright 2011 Joel Martin and websockify contributors. GNU Lesser General Public License v3.0 (LGPL-3.0).
+   https://github.com/novnc/websockify
+   YUMI Py uses an unmodified copy as a separate Python package. Its license text is in websockify-COPYING.txt, and its source
+   code is available at the address above.
+
+3. Pillow  (image handling for the Ventoy boot-theme picker)
+   Copyright (c) the Pillow contributors. MIT-CMU (HPND) license. https://python-pillow.org
+
+4. tkinterdnd2  (drag and drop of ISO files on Linux)
+   MIT License. https://github.com/Eliav2/tkinterdnd2 - includes the tkdnd Tcl extension (BSD-style license,
+   https://github.com/petasis/tkdnd).
+
+5. certifi  (CA certificate bundle for HTTPS downloads)
+   MPL-2.0. https://github.com/certifi/python-certifi
+
+6. python-zstandard  (.img.zst / .zst decompression support)
+   BSD 3-Clause License. https://github.com/indygreg/python-zstandard
+
+DOWNLOADED ON REQUEST (NOT INCLUDED IN THE PROGRAM FILE)
+
+7. noVNC  (LAN Share: the in-browser VNC viewer, downloaded the first time LAN Share is started)
+   Copyright the noVNC authors. Mostly MPL-2.0, with some files under other permissive licenses; each download carries its own
+   license files. https://github.com/novnc/noVNC
+
+8. PortableEMU / QEMU  (Test Boot / Install-to-VM / LAN Share virtualization runtime, downloaded on request)
+   GNU General Public License v2.0 (GPL-2.0) and component licenses. https://www.qemu.org
+
+BUNDLED WITH THE DRIVE FILES
+
+9. Ventoy, 7-Zip, mke2fs and dd
+   Each is bundled under its own open-source license (Ventoy is mainly GPL-3.0: https://github.com/ventoy/Ventoy). See the license
+   files shipped with each tool.
+
+All product and company names are trademarks of their owners. Their use here does not imply affiliation or endorsement.
+
+-------------------------------------------------------------------------------------------------------------------------------
+segno - license text
+-------------------------------------------------------------------------------------------------------------------------------
+Copyright (c) 2016 - 2025, Lars Heuer
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

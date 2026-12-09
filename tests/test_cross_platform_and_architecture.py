@@ -1,0 +1,178 @@
+"""Cross-platform compatibility checks and modular GUI architecture smoke tests."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import yumi
+import yumi.app
+import yumi.config
+import yumi.services
+import yumi.ui.dialogs
+import yumi.ui.main_window
+import yumi.ui.system_helpers
+import yumi.ui.widgets
+import yumi_engine.core as core
+import yumi_engine.drives as drives
+import yumi_gui
+
+
+class TestCrossPlatformCompatibility(unittest.TestCase):
+    def test_version_parsing_and_sudo_script_quoting(self):
+        import queue
+        self.assertEqual(yumi.ui.system_helpers._parse_version("1.1.17"), (1, 1, 17))
+        self.assertEqual(yumi.ui.system_helpers._parse_version("1.10.2-rc1"), (1, 10, 2))
+        q = queue.Queue()
+        mock_proc = mock.MagicMock()
+        mock_proc.stdout = iter(["ok\n"])
+        mock_proc.returncode = 0
+        mock_proc.wait.return_value = 0
+        with mock.patch("yumi_engine.core.IS_WINDOWS", False), \
+             mock.patch("yumi_engine.core.os.geteuid", return_value=0, create=True), \
+             mock.patch("yumi_engine.core.os.chmod", create=True), \
+             mock.patch("yumi_engine.core._popen", return_value=mock_proc):
+            rc = core.sudo_script("echo hello\n", q)
+        self.assertEqual(rc, 0)
+
+    def test_drive_root_windows_and_posix_paths(self):
+        with tempfile.TemporaryDirectory() as td:
+            resolved = drives.drive_root(td)
+            # Compare Windows 8.3 short paths vs long paths consistently
+            self.assertEqual(os.path.normcase(os.path.realpath(resolved)), os.path.normcase(os.path.realpath(td)))
+
+    def test_relaunch_cmd_and_clean_env_for_frozen_and_nuitka_exes(self):
+        sh = yumi.ui.system_helpers
+        with mock.patch.dict(os.environ, {
+            "_MEIPASS": "C:\\Temp\\_MEI1",
+            "_MEIPASS2": "C:\\Temp\\_MEI2",
+            "NUITKA_ONEFILE_PARENT": "1234",
+            "NUITKA_ONEFILE_BINARY": "C:\\Apps\\yumi_py.exe",
+            "KEEP_VAR": "ok",
+        }, clear=False):
+            clean = sh._clean_relaunch_env()
+            self.assertNotIn("_MEIPASS", clean)
+            self.assertNotIn("_MEIPASS2", clean)
+            self.assertNotIn("NUITKA_ONEFILE_PARENT", clean)
+            self.assertNotIn("NUITKA_ONEFILE_BINARY", clean)
+            self.assertEqual(clean.get("KEEP_VAR"), "ok")
+            with mock.patch.object(sh.sys, "argv", ["ignored.py", "--demo"]):
+                cmd = sh._relaunch_cmd()
+                self.assertEqual(cmd, [os.path.abspath("C:\\Apps\\yumi_py.exe"), "--demo"])
+                self.assertTrue(sh._is_frozen_binary())
+
+        with mock.patch.dict(os.environ, {"NUITKA_ONEFILE_BINARY": ""}, clear=False):
+            os.environ.pop("NUITKA_ONEFILE_BINARY", None)
+            with mock.patch.object(sh.sys, "frozen", True, create=True), \
+                 mock.patch.object(sh.sys, "executable", "C:\\Apps\\yumi_py.exe"), \
+                 mock.patch.object(sh.sys, "argv", ["C:\\Apps\\yumi_py.exe"]):
+                self.assertEqual(sh._relaunch_cmd(), [os.path.abspath("C:\\Apps\\yumi_py.exe")])
+                self.assertTrue(sh._is_frozen_binary())
+
+
+class TestRefactoredArchitectureAndHeadlessTkSmoke(unittest.TestCase):
+    def test_yumi_gui_facade_preserves_key_public_symbols(self):
+        self.assertEqual(yumi_gui.APP_VERSION, yumi.APP_VERSION)
+        self.assertIs(yumi_gui.YumiApp, yumi.ui.main_window.YumiApp)
+        self.assertIs(yumi_gui.PrepareDriveDialog, yumi.ui.dialogs.PrepareDriveDialog)
+        self.assertIs(yumi_gui.styled_button, yumi.ui.widgets.styled_button)
+        self.assertIs(yumi_gui.main, yumi.app.main)
+
+    def test_headless_yumi_app_builds_and_tears_down_cleanly(self):
+        try:
+            import tkinter as tk
+            probe = tk.Tk()
+            probe.withdraw()
+            probe.destroy()
+        except Exception as exc:
+            self.skipTest(f"Tk display unavailable in this environment: {exc}")
+
+        with mock.patch.dict(os.environ, {"YUMI_TEST_NO_WIZARD": "1"}), \
+             mock.patch("yumi.ui.main_window.list_drives", return_value=[]):
+            app = yumi.ui.main_window.YumiApp()
+            app.withdraw()
+            app.update_idletasks()
+            # Verify Dashboard, collapsible sidebar, RoundedCard, and LAN Share toggle exist
+            self.assertEqual(app.current_tab, "dashboard")
+            self.assertIn("dashboard", app.panels)
+            self.assertFalse(app._sidebar_collapsed)
+            app.toggle_sidebar()
+            self.assertTrue(app._sidebar_collapsed)
+            app.toggle_sidebar()
+            self.assertFalse(app._sidebar_collapsed)
+            app.drives = [
+                {
+                    "device": "D:", "label": "D:", "fs": "NTFS",
+                    "total_gb": 3686.0, "used_gb": 1200.0, "prepared": False,
+                    "removable": False, "drive_type": "3", "model": "D:",
+                },
+                {
+                    "device": "F:", "label": "YUMI", "fs": "EXFAT",
+                    "total_gb": 57.3, "used_gb": 24.3, "prepared": True,
+                    "removable": True, "drive_type": "2", "model": "YUMI",
+                },
+                {
+                    "device": "I:", "label": "1TB SEAGATE HDD", "fs": "NTFS",
+                    "total_gb": 931.5, "used_gb": 500.0, "prepared": False,
+                    "removable": False, "drive_type": "3", "model": "1TB SEAGATE HDD",
+                },
+            ]
+            app.selected_drive = app.drives[1]
+            app._refresh_dashboard()
+            self.assertEqual(app._dash_kpi_vals["drives"].cget("text"), "1")
+            self.assertIn("2 fixed HDD/SSD", app._dash_kpi_subs["drives"].cget("text"))
+            self.assertEqual(app._dash_drv_name.cget("text"), "YUMI")
+            from yumi.ui.tabs.dashboard_tab import _classify_drive_bus
+            self.assertEqual(_classify_drive_bus(app.drives[0]), ("HDD", False))
+            self.assertEqual(_classify_drive_bus(app.drives[1]), ("USB", True))
+            self.assertEqual(_classify_drive_bus(app.drives[2]), ("HDD", False))
+            self.assertIn("dashboard", app._sb_nav_cards)
+            self.assertIn("create", app._sb_nav_cards)
+            self.assertTrue(hasattr(app, "theme_btn"))
+            self.assertIsInstance(app._status_chip, yumi.ui.widgets.RoundedBadge)
+            self.assertIsInstance(app._dash_status_pill, yumi.ui.widgets.RoundedBadge)
+            with mock.patch("yumi.ui.tabs.about_tab.save_settings") as m_save, \
+                 mock.patch("yumi.ui.tabs.about_tab._relaunch_app") as m_relaunch:
+                app._toggle_theme()
+                m_save.assert_called_once()
+                m_relaunch.assert_called_once()
+
+            # Verify LAN Share localhost toggle exists in refactored UI
+            self.assertTrue(hasattr(app, "_lanshare_localhost_var"))
+            self.assertFalse(app._lanshare_localhost_var.get())
+            app.switch_tab("lanshare")
+            app.switch_tab("about")
+            app.switch_tab("create")
+            app.switch_tab("dashboard")
+            app.update_idletasks()
+            app.destroy()
+
+    def test_multi_scale_presets_and_theme_palettes(self):
+        import yumi_engine.theme as theme_mod
+        self.assertEqual(set(theme_mod.C_DARK.keys()), set(theme_mod.C_LIGHT.keys()))
+        self.assertEqual(theme_mod.C_DARK["bg"], "#10141E")
+        self.assertEqual(theme_mod.C_DARK["accent"], "#568CFF")
+        try:
+            import tkinter as tk
+            probe = tk.Tk()
+            probe.withdraw()
+            probe.destroy()
+        except Exception as exc:
+            self.skipTest(f"Tk display unavailable: {exc}")
+
+        for factor in ("1.0", "1.25", "1.5", "2.0"):
+            with mock.patch.dict(os.environ, {"YUMI_TEST_NO_WIZARD": "1", "GDK_SCALE": factor}), \
+                 mock.patch("yumi.ui.main_window.list_drives", return_value=[]):
+                app = yumi.ui.main_window.YumiApp()
+                app.withdraw()
+                app.update_idletasks()
+                self.assertGreater(app.winfo_reqwidth(), 200)
+                self.assertGreater(app.winfo_reqheight(), 200)
+                app.destroy()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,89 @@
+# YUMI Py Studio — Your Universal Multiboot Installer (v1.1.17)
+
+> **Unofficial Community Fork & Enhanced Edition** based on official **YUMI Py v1.1.16** ([yumiusb.com/yumi_py](https://yumiusb.com/yumi_py/)).  
+> Full credit for the original YUMI / YUMI Py architecture, Ventoy integration, PendriveLinux OS boot support, and distribution catalog belongs to the upstream **YUMI Project**.
+
+A cross-platform Python/Tkinter multiboot USB creator powered by Ventoy. Supports preparing drives, adding multiple Linux/Windows/utility ISOs, persistence files, Windows-on-VHD, PendriveLinux OS images, Auto Download, Drive Tools (backup/restore/clone/wipe with physical device fingerprint safety checks), QEMU test booting, and authenticated LAN Share.
+
+## Requirements
+
+- **Python 3.9+** with `tkinter`
+- Optional packages (see `requirements.txt`):
+  - `pillow` — Custom Ventoy boot menu background cropping/preview & anti-aliased spinner
+  - `certifi` — Up-to-date CA bundle for HTTPS downloads and update checks
+  - `zstandard` — `.img.zst` OS image decompression on Windows
+  - `websockify` + `segno` — LAN Share browser VNC proxy and QR codes
+
+## Running from Source
+
+```bash
+python yumi_gui.py
+```
+
+*(Note: Preparing drives, formatting persistence files, and raw disk operations require Administrator privileges on Windows or `root` via `sudo`/`pkexec` on Linux.)*
+
+## Building Binaries
+
+### Windows (`.exe`)
+
+- **Fast one-file executable via PyInstaller** (no C compiler download required):
+  ```bat
+  build-pyinstaller.bat
+  ```
+  Outputs `dist\yumi_py-<version>.exe`.
+
+- **One-file executable via Nuitka**:
+  ```bat
+  build-onefile.bat
+  ```
+  Outputs `dist\yumi_py-<version>.exe`. Set `YUMI_NO_PAUSE=1` to skip the final `pause` prompt in automated builds.
+
+- **Standalone folder distribution via Nuitka**:
+  ```bat
+  build-standalone.bat
+  ```
+  Outputs `dist\yumi_gui.dist\yumi_py-<version>.exe`.
+
+These scripts automatically detect Python 3.9+ (`py -3.9`, `py -3`, or `python`), fetch the latest official Windows Ventoy release via `fetch_ventoy.py`, install build dependencies, and package the application.
+
+### Linux (Standalone binary via PyInstaller + Xft-enabled Python/Tk)
+
+- **Ubuntu / Debian host**:
+  ```bash
+  bash build-onefile.sh
+  ```
+  Compiles Tcl/Tk 8.6.14 (with Xft font anti-aliasing) and Python 3.11.9 from source (cached in `.pybuild/`), fetches Linux Ventoy via `fetch_ventoy.py`, and outputs `dist/yumi_py-<version>`.
+
+- **Legacy glibc 2.17 build via Docker (`manylinux2014`)**:
+  ```bash
+  bash build-manylinux2014.sh
+  ```
+  Outputs `dist/yumi_py-<version>-legacy`.
+
+## Project Layout
+
+- `yumi_gui.py` — Thin facade & build entrypoint re-exporting `yumi` and `yumi_engine` symbols
+- `yumi/` — Modular application shell, configuration (`config/`), services (`services/`), UI widgets/dialogs/controllers (`ui/`), and Studio tabs (`ui/tabs/`)
+- `yumi_engine/` — Core engine modules (`core.py`, `theme.py`, `drives.py`, `imaging.py`, `jobs.py`, `testboot.py`, `winraw.py`, `wineject.py`, `errlog.py`)
+- `yumi_lan_share.py` — Authenticated local network QEMU + noVNC launcher server
+- `yumi_dragdrop.py` — Drag-and-drop integration helpers
+- `iso_resolver.py` & `iso_sources.json` — Auto Download source resolution
+- `distros.json` — Supported distribution catalog
+- `fetch_ventoy.py` — Official Ventoy release fetcher & strict SHA-256 verifier
+- `fetch_qemu.py` — PortableEMU (QEMU for Windows) installer with SHA-256 & zip-slip validation into `PortableEMU/`
+- `scripts/release_audit.py` — Release integrity, license/notice check, schema validator, and `SHA256SUMS.txt` generator
+- `tests/` — Automated unit, safety, security, compatibility matrix, and headless Tk verification suite
+- `YUMI4Windows/` & `YUMI4Linux/` — Platform tools and YUMI Ventoy boot theme assets
+
+## QEMU Testing Setup
+
+- **Windows**: Run `python fetch_qemu.py` to install PortableEMU into `PortableEMU/qemu-windows/`, or place `PortableEMU/qemu-windows/` on your USB drive (YUMI also offers automatic download in the **Installed** tab). Both `.iso` (CD-ROM) and `.img`/`.vhd`/`.vhdx` (USB disk snapshot + BIOS/UEFI OVMF auto-detection) images are supported.
+- **Linux**: Install system QEMU (`sudo apt install qemu-system-x86 qemu-kvm` or your distro's equivalent).
+
+## Credits, Attribution & Licensing (GNU GPLv2)
+
+This repository is an independent modified distribution (**v1.1.17**) forked from official **YUMI Py v1.1.16** (`https://yumiusb.com/yumi_py/`). In accordance with **GNU General Public License v2** (`license.txt` and `YUMI-Copying.txt`):
+
+- **Original Work Credit**: All core YUMI / YUMI exFAT / YUMI Py design and original code remain credited to the YUMI Project (`https://yumiusb.com/yumi_py/`).
+- **Major Modifications in v1.1.17** (see `CHANGELOG.md` for full details): Windows 11-inspired Studio UI (`Dashboard`, collapsible `WORKSPACE` sidebar, anti-aliased rounded components & Light/Dark themes), `yumi/` package modularization, LAN Share token/POST/rate-limit security hardening, strict QEMU & Ventoy SHA-256 archive validation, formal job state machine & operation audit trail, pre-command physical drive fingerprint reconfirmation, and an automated 51-test verification suite.
+- **License**: Distributed under the **GNU General Public License v2** (`license.txt`, `YUMI-Copying.txt`). Third-party component licenses and attributions are preserved in `THIRD_PARTY_NOTICES.txt` and `websockify-COPYING.txt`.

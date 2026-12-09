@@ -1,0 +1,19 @@
+* text=auto
+
+# Keep Unix shell scripts and systemd/init files strictly LF
+*.sh text eol=lf
+make-boot-stub.sh text eol=lf
+plx-ventoy-firstboot text eol=lf
+plx-ventoy-firstboot.service text eol=lf
+
+# Keep Windows batch scripts CRLF
+*.bat text eol=crlf
+
+# Binary files
+*.png binary
+*.ico binary
+*.exe binary
+*.dll binary
+*.zip binary
+*.gz binary
+*.xz binary

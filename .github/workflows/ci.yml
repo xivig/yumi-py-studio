@@ -1,0 +1,59 @@
+name: YUMI Py CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: ${{ matrix.os }} (Python ${{ matrix.python-version }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11", "3.12"]
+
+    runs-on: ${{ matrix.os }}
+    env:
+      YUMI_TEST_NO_WIZARD: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Linux Tk runtime
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk xvfb
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      - name: Byte-compile modules
+        run: |
+          python -m compileall -q yumi yumi_engine tests yumi_gui.py yumi_lan_share.py fetch_qemu.py fetch_ventoy.py iso_resolver.py scripts
+
+      - name: Run release, license & schema audit
+        run: |
+          python scripts/release_audit.py
+
+      - name: Run automated test suite (Linux with Xvfb)
+        if: runner.os == 'Linux'
+        run: |
+          xvfb-run -a python -m pytest -v
+
+      - name: Run automated test suite (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          python -m pytest -v
