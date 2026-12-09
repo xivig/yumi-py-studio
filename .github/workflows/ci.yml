@@ -163,7 +163,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .pybuild
-          key: linux-pybuild-${{ runner.arch }}-${{ hashFiles('build-onefile.sh') }}
+          key: linux-pybuild-${{ runner.arch }}-tcl8.6.14-py3.11.9
+          restore-keys: |
+            linux-pybuild-${{ runner.arch }}-
 
       - name: Build Linux standalone binary
         run: |

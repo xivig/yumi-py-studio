@@ -13,14 +13,23 @@ from yumi_engine.testboot import *  # noqa: F401,F403
 from yumi.config.paths import (
     APP_VERSION,
     AUTO_CHECK_FOR_UPDATES,
+    GITHUB_REPO,
     PENDRIVELINUX_OS_URL,
+    REPO_DESCRIPTION,
     UPDATE_CHECK_URL,
     UPDATE_DOWNLOAD_URL,
 )
 from yumi.ui.widgets import *  # noqa: F401,F403
 from yumi.ui.dialogs import *  # noqa: F401,F403
 from yumi.ui.system_helpers import (
-    _fetch_latest_version, _open_url, _parse_version, _relaunch_app
+    _fetch_latest_version,
+    _open_url,
+    _parse_version,
+    _relaunch_app,
+    apply_downloaded_update,
+    current_packaged_executable,
+    download_verified_update,
+    fetch_latest_release,
 )
 
 
@@ -49,17 +58,22 @@ class AboutTabMixin:
             return c
 
         # ── Overview & Quick Start Card ──────────────────────────────────────
-        ov = make_about_card("YUMI - Your Universal Multiboot Installer")
+        ov = make_about_card("YUMI Py Studio - Universal Multiboot USB Creator")
         tk.Label(ov,
-                 text="YUMI is a tool for creating multiboot USB drives. It provides popular "
-                      "Linux distribution info, including homepages and download links. "
-                      "The tool allows for persistent file creation for saving changes and "
-                      "restoring them on subsequent boots where applicable. ISOs are organised "
-                      "into categories on the drive.",
+                 text=REPO_DESCRIPTION,
+                 bg=C["panel"], fg=C["text"], font=UF(9, "bold"),
+                 justify="left", anchor="w", wraplength=540).pack(fill="x", padx=14, pady=(0, 6))
+
+        tk.Label(ov,
+                 text="YUMI is a cross-platform tool for creating multiboot USB drives powered by "
+                      "Ventoy and PendriveLinux. It supports persistence files, Windows-on-VHD, "
+                      "verified ISO auto-downloads, Drive Tools (backup/restore/clone/wipe), QEMU "
+                      "test booting, and authenticated LAN Share. Original YUMI Py design is "
+                      "credited to the YUMI Project (yumiusb.com).",
                  bg=C["panel"], fg=C["muted"], font=UF(9),
                  justify="left", anchor="w", wraplength=540).pack(fill="x", padx=14, pady=(0, 8))
 
-        tk.Label(ov, text="This standalone Python GUI is a port of YUMI exFAT. Usage is simple:",
+        tk.Label(ov, text="Quick steps to add distributions:",
                  bg=C["panel"], fg=C["muted"], font=UF(9),
                  justify="left", anchor="w").pack(fill="x", padx=14, pady=(0, 4))
 
@@ -75,7 +89,17 @@ class AboutTabMixin:
 
         links_row = tk.Frame(ov, bg=C["panel"])
         links_row.pack(fill="x", padx=14, pady=(10, 12))
-        tk.Label(links_row, text="Source:", bg=C["panel"], fg=C["muted"],
+        tk.Label(links_row, text="GitHub:", bg=C["panel"], fg=C["muted"],
+                 font=UF(9)).pack(side="left")
+        tk.Button(
+            links_row, text=GITHUB_REPO,
+            bg=C["panel"], fg=C["accent"],
+            activebackground=C["panel2"], activeforeground=C["accent2"],
+            relief="flat", bd=0, highlightthickness=0, cursor="hand2",
+            font=UF(9, "underline"),
+            command=lambda: _open_url(f"https://github.com/{GITHUB_REPO}"),
+        ).pack(side="left", padx=(4, 14))
+        tk.Label(links_row, text="Upstream:", bg=C["panel"], fg=C["muted"],
                  font=UF(9)).pack(side="left")
         tk.Button(
             links_row, text="yumiusb.com/yumi_py/",
@@ -84,7 +108,7 @@ class AboutTabMixin:
             relief="flat", bd=0, highlightthickness=0, cursor="hand2",
             font=UF(9, "underline"),
             command=lambda: _open_url("https://yumiusb.com/yumi_py/"),
-        ).pack(side="left", padx=(4, 16))
+        ).pack(side="left", padx=(4, 14))
         tk.Label(links_row, text="Enjoying YUMI?", bg=C["panel"], fg=C["muted"],
                  font=UF(9)).pack(side="left")
         tk.Button(
@@ -166,6 +190,14 @@ class AboutTabMixin:
             small=True,
         )
         self._update_check_btn.pack(side="left", padx=(12, 0))
+        self._about_update_now_btn = styled_button(
+            ver_row, "Update Now…",
+            command=self._on_update_banner_click,
+            success=True, small=True, bold=True,
+        )
+        self._about_update_status_lbl = tk.Label(
+            upd_card, text="", bg=C["panel"], fg=C["success"], font=UF(9, "bold"), anchor="w",
+        )
         diag_btn = styled_button(ver_row, "Copy diagnostics", self._on_copy_diagnostics, small=True)
         diag_btn.pack(side="left", padx=(8, 0))
         add_tooltip(diag_btn, "Copy version, system and selected-drive details (and the last log) to the "
@@ -257,32 +289,103 @@ class AboutTabMixin:
         _relaunch_app()
 
     def check_for_updates(self, manual: bool = False):
-        """Check yumiusb.com for a newer YUMI PY version.
+        """Check GitHub Releases for a newer YUMI Py Studio release.
 
-        manual=True (user clicked "Check for Updates"): always reports a
-        result, including "you're up to date" and network-failure messages.
-        manual=False (silent startup check): stays quiet unless a newer
-        version is actually available, mirroring the YUMI.nsi behavior where
-        $RecentVersionDisplay only forces the "up to date" popup on demand.
+        manual=True: always displays up-to-date or error dialogs.
+        manual=False (startup check): stays silent when current/offline, and
+        surfaces an in-app header pill + toast + optional modal when a newer
+        release is found.
         """
         if manual and hasattr(self, "_update_check_btn"):
             self._update_check_btn.configure(state="disabled", text="Checking…")
 
         def worker():
-            latest = _fetch_latest_version()
-            self._post_ui(self._on_update_check_result, latest, manual)
+            rel = fetch_latest_release()
+            if not rel:
+                ver = _fetch_latest_version()
+                if ver:
+                    rel = {
+                        "version": ver,
+                        "tag": f"v{ver.lstrip('vV')}",
+                        "html_url": UPDATE_DOWNLOAD_URL,
+                        "notes": "",
+                        "asset_name": "",
+                        "asset_url": "",
+                        "asset_size": 0,
+                        "checksum_url": "",
+                    }
+            self._post_ui(self._on_update_check_result, rel, manual)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_update_check_result(self, latest: str, manual: bool):
+    def _show_update_notification(self, release_info: dict, toast: bool = True) -> None:
+        """Display persistent header pill & About card badge when an update is available."""
+        self._latest_release_info = release_info
+        ver = str(release_info.get("version") or "")
+        if hasattr(self, "_update_banner_btn"):
+            try:
+                self._update_banner_btn.configure(text=f"⬆ Update v{ver}")
+                if not self._update_banner_btn.winfo_manager():
+                    self._update_banner_btn.pack(side="right", padx=(6, 0))
+            except Exception:
+                ignored()
+        if hasattr(self, "_about_update_status_lbl"):
+            try:
+                self._about_update_status_lbl.configure(
+                    text=f"New version available: v{ver} (current: v{APP_VERSION})",
+                )
+                if not self._about_update_status_lbl.winfo_manager():
+                    self._about_update_status_lbl.pack(fill="x", padx=14, pady=(0, 4))
+            except Exception:
+                ignored()
+        if hasattr(self, "_about_update_now_btn"):
+            try:
+                if not self._about_update_now_btn.winfo_manager():
+                    self._about_update_now_btn.pack(side="left", padx=(8, 0))
+            except Exception:
+                ignored()
+        if toast and hasattr(self, "_show_toast"):
+            try:
+                self._show_toast(
+                    f"YUMI Py Studio v{ver} is available — click '⬆ Update v{ver}' to review & install.",
+                    kind="success",
+                )
+            except Exception:
+                ignored()
+
+    def _on_update_banner_click(self):
+        if self._latest_release_info:
+            self._open_update_dialog(self._latest_release_info)
+        else:
+            self.check_for_updates(manual=True)
+
+    def _on_update_check_result(self, release_info, manual: bool):
         if manual and hasattr(self, "_update_check_btn"):
             self._update_check_btn.configure(state="normal", text="Check for Updates")
 
+        # Backwards-compat if anything invokes _on_update_check_result with a bare str
+        if isinstance(release_info, str):
+            release_info = (
+                {
+                    "version": release_info,
+                    "tag": f"v{release_info.lstrip('vV')}",
+                    "html_url": UPDATE_DOWNLOAD_URL,
+                    "notes": "",
+                    "asset_name": "",
+                    "asset_url": "",
+                    "asset_size": 0,
+                    "checksum_url": "",
+                }
+                if release_info
+                else None
+            )
+
+        latest = str((release_info or {}).get("version") or "")
         if not latest:
             if manual:
                 messagebox.showwarning(
                     "Update check failed",
-                    "Could not check for the latest version.\n\n"
+                    "Could not check for the latest release.\n\n"
                     "Please check your internet connection and try again.",
                 )
             return
@@ -291,28 +394,171 @@ class AboutTabMixin:
             if manual:
                 messagebox.showinfo(
                     "Up to date",
-                    f"You're currently using the most recent version of YUMI PY "
+                    f"You're currently using the most recent version of YUMI Py Studio "
                     f"({APP_VERSION}).",
                 )
             return
 
+        self._show_update_notification(release_info, toast=(not manual))
+
         if not manual:
-            # Startup check: ask once per new version, and never on top of a
-            # job that's already running.
+            # Show the modal prompt at most once per version, never while a job is active
+            # (the persistent top-bar notification pill remains clickable regardless).
             if load_settings().get("update_prompted_version") == latest:
                 return
             if self._busy_message(False):
-                return          # a task is running - ask on a later start instead
+                return
             save_settings(update_prompted_version=latest)
 
-        go = messagebox.askyesno(
-            "Update available",
-            f"You're using YUMI PY {APP_VERSION}.\n\n"
-            f"YUMI PY {latest} is available.\n\n"
-            "Open the download page now?"
-            + ("" if manual else "\n\n(You won't be asked again about this version. "
-                                 "Check for Updates in the About tab always works.)"),
-        )
-        if go:
-            _open_url(UPDATE_DOWNLOAD_URL)
+        self._open_update_dialog(release_info)
+
+    def _open_update_dialog(self, release_info: dict):
+        """Show update details and provide verified one-click download/install or browser link."""
+        latest = str(release_info.get("version") or "")
+        html_url = str(release_info.get("html_url") or UPDATE_DOWNLOAD_URL)
+        asset_name = str(release_info.get("asset_name") or "")
+        asset_url = str(release_info.get("asset_url") or "")
+        checksum_url = str(release_info.get("checksum_url") or "")
+        notes = str(release_info.get("notes") or "").strip()
+        pkg_exe = current_packaged_executable()
+
+        win = tk.Toplevel(self)
+        win.title(f"YUMI Py Studio Update — v{latest}")
+        win.configure(bg=C["bg"])
+        win.transient(self)
+        win.grab_set()
+        win.resizable(False, False)
+
+        card = tk.Frame(win, bg=C["panel"], highlightbackground=C["border"], highlightthickness=1)
+        card.pack(fill="both", expand=True, padx=16, pady=16)
+
+        tk.Label(
+            card,
+            text=f"Update Available: v{latest}",
+            bg=C["panel"], fg=C["text"], font=UF(12, "bold"), anchor="w",
+        ).pack(fill="x", padx=16, pady=(14, 4))
+
+        tk.Label(
+            card,
+            text=f"Installed: v{APP_VERSION}    →    Latest: v{latest}",
+            bg=C["panel"], fg=C["success"], font=UF(9, "bold"), anchor="w",
+        ).pack(fill="x", padx=16, pady=(0, 8))
+
+        if asset_name and checksum_url:
+            pkg_note = (
+                f"Package: {asset_name} (SHA-256 verified via SHA256SUMS.txt)\n"
+                + ("Click 'Download & Install' to apply the update and restart."
+                   if pkg_exe else
+                   "Running from source — click 'Download Binary' to save the verified build, "
+                   "or run 'git pull' to update your source tree.")
+            )
+        elif asset_name:
+            pkg_note = f"Package: {asset_name} (release page: {html_url})"
+        else:
+            pkg_note = f"Open the GitHub Release page to download v{latest}."
+
+        tk.Label(
+            card, text=pkg_note, bg=C["panel"], fg=C["muted"], font=UF(9),
+            justify="left", anchor="w", wraplength=480,
+        ).pack(fill="x", padx=16, pady=(0, 8))
+
+        if notes:
+            preview = "\n".join(notes.splitlines()[:8])
+            if len(notes.splitlines()) > 8 or len(preview) > 500:
+                preview = preview[:500].rstrip() + "…"
+            notes_box = tk.Text(
+                card, height=7, width=60, wrap="word",
+                bg=C["panel2"], fg=C["text"], bd=0, highlightthickness=1,
+                highlightbackground=C["border"], font=UF(8), padx=10, pady=8,
+            )
+            notes_box.insert("1.0", preview)
+            notes_box.configure(state="disabled")
+            notes_box.pack(fill="x", padx=16, pady=(0, 10))
+
+        prog_lbl = tk.Label(card, text="", bg=C["panel"], fg=C["muted"], font=UF(8), anchor="w")
+        prog_bar = ttk.Progressbar(card, mode="determinate", maximum=100)
+
+        btn_row = tk.Frame(card, bg=C["panel"])
+        btn_row.pack(fill="x", padx=16, pady=(6, 14))
+
+        def _open_page():
+            _open_url(html_url)
+            win.destroy()
+
+        def _start_download():
+            install_btn.configure(state="disabled", text="Downloading…")
+            open_btn.configure(state="disabled")
+            later_btn.configure(state="disabled")
+            prog_lbl.configure(text=f"Fetching SHA256SUMS.txt & {asset_name}…", fg=C["muted"])
+            prog_lbl.pack(fill="x", padx=16, pady=(2, 2))
+            prog_bar.pack(fill="x", padx=16, pady=(0, 8))
+
+            def _on_prog(recv: int, total: int):
+                pct = int((recv * 100) / max(1, total))
+                self._post_ui(
+                    lambda p=pct, r=recv: (
+                        prog_bar.configure(value=min(100, p)),
+                        prog_lbl.configure(text=f"Downloading {asset_name} ({r / 1048576:.1f} MiB)…"),
+                    )
+                )
+
+            def _worker():
+                try:
+                    dest_dir = pkg_exe.parent if pkg_exe else (Path.home() / "Downloads")
+                    res = download_verified_update(
+                        release_info,
+                        dest_dir=dest_dir,
+                        progress_cb=_on_prog,
+                        require_checksum=bool(checksum_url),
+                    )
+                    if pkg_exe is not None:
+                        applied = apply_downloaded_update(res["path"], target_exe=pkg_exe, relaunch=True)
+                    else:
+                        applied = {"mode": "downloaded_only", "path": str(res["path"]), "restarting": False}
+
+                    def _done_ui():
+                        if applied.get("restarting"):
+                            win.destroy()
+                            self.after(200, self.destroy)
+                        else:
+                            prog_bar.configure(value=100)
+                            prog_lbl.configure(
+                                text=f"Verified & saved to {applied['path']}",
+                                fg=C["success"],
+                            )
+                            open_btn.configure(state="normal")
+                            later_btn.configure(state="normal", text="Close")
+
+                    self._post_ui(_done_ui)
+                except Exception as exc:
+                    err_txt = str(exc)
+
+                    def _err_ui():
+                        prog_lbl.configure(text=f"Update failed: {err_txt}", fg=C["danger"])
+                        install_btn.configure(
+                            state="normal",
+                            text="Download & Install" if pkg_exe else "Download Binary",
+                        )
+                        open_btn.configure(state="normal")
+                        later_btn.configure(state="normal")
+
+                    self._post_ui(_err_ui)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        later_btn = styled_button(btn_row, "Later", win.destroy, small=True)
+        later_btn.pack(side="right")
+        open_btn = styled_button(btn_row, "Open Release Page", _open_page, small=True)
+        open_btn.pack(side="right", padx=(0, 8))
+
+        can_direct_download = bool(asset_url and checksum_url)
+        install_label = "Download & Install" if pkg_exe else "Download Binary"
+        install_btn = styled_button(btn_row, install_label, _start_download, success=True, small=True, bold=True)
+        if can_direct_download:
+            install_btn.pack(side="right", padx=(0, 8))
+
+        win.update_idletasks()
+        x = self.winfo_rootx() + max(20, (self.winfo_width() - win.winfo_width()) // 2)
+        y = self.winfo_rooty() + max(20, (self.winfo_height() - win.winfo_height()) // 2)
+        win.geometry(f"+{x}+{y}")
 

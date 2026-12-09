@@ -591,11 +591,11 @@ if [ -f "$OUTPUT" ]; then
                 sleep 5
                 if kill -0 "$SMOKE_PID" 2>/dev/null; then
                     echo "  OK: binary is still running after 5s (reached the Tk main loop) - killing test instance."
-                    kill "$SMOKE_PID" 2>/dev/null
-                    wait "$SMOKE_PID" 2>/dev/null
+                    kill "$SMOKE_PID" 2>/dev/null || true
+                    wait "$SMOKE_PID" 2>/dev/null || true
                 else
-                    wait "$SMOKE_PID" 2>/dev/null
-                    SMOKE_STATUS=$?
+                    SMOKE_STATUS=0
+                    wait "$SMOKE_PID" 2>/dev/null || SMOKE_STATUS=$?
                     echo "  WARNING: binary exited on its own within 5s (status $SMOKE_STATUS)."
                     echo "  Possible UPX/decompression failure - verify on a real desktop before shipping."
                 fi

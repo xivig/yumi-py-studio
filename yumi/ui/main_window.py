@@ -409,6 +409,13 @@ class YumiApp(
             right_hdr, "Setup Wizard", self.open_setup_wizard, small=True,
         ).pack(side="right")
 
+        self._latest_release_info = None
+        self._update_banner_btn = styled_button(
+            right_hdr, "⬆ Update", self._on_update_banner_click,
+            success=True, small=True, bold=True,
+        )
+        add_tooltip(self._update_banner_btn, "A new verified YUMI Py Studio release is available")
+
         self.tab_btns: Dict[str, object] = {}
         self._tab_slots: Dict[str, object] = {}
         self._tab_bars: Dict[str, object] = {}

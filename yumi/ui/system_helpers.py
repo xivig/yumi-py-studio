@@ -13,39 +13,27 @@ from yumi_engine.testboot import *  # noqa: F401,F403
 from yumi.config.paths import (
     APP_VERSION,
     AUTO_CHECK_FOR_UPDATES,
+    GITHUB_REPO,
     PENDRIVELINUX_OS_URL,
+    REPO_DESCRIPTION,
     UPDATE_CHECK_URL,
     UPDATE_DOWNLOAD_URL,
+)
+from yumi.services.update_service import (
+    apply_downloaded_update,
+    current_packaged_executable,
+    download_verified_update,
+    fetch_latest_release,
+    is_newer_version,
+    parse_version as _parse_version,
 )
 
 
 # ── Update check ────────────────────────────────────────────────────────────
-def _parse_version(v: str) -> tuple:
-    """Turn '1.10.2' into (1, 10, 2) for a numeric comparison. Falls back to
-    an empty tuple for anything that doesn't look like a version number."""
-    parts = re.split(r"[._-]", v.strip())
-    out = []
-    for p in parts:
-        if p.isdigit():
-            out.append(int(p))
-        else:
-            break
-    return tuple(out)
-
-
-def _fetch_latest_version(timeout: int = 6) -> str:
-    """Download and return the latest version string from UPDATE_CHECK_URL,
-    or '' on any failure (offline, timeout, 404, etc.)."""
-    try:
-        req = urllib.request.Request(
-            UPDATE_CHECK_URL, headers={"User-Agent": "YUMI-GUI-Update-Check"}
-        )
-        ctx = _https_context()
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-            raw = resp.read().decode("utf-8", errors="ignore")
-        return raw.strip().splitlines()[0].strip() if raw.strip() else ""
-    except Exception:
-        return ""
+def _fetch_latest_version(timeout: int = 8) -> str:
+    """Return latest release version string from UPDATE_CHECK_URL, or '' on failure."""
+    rel = fetch_latest_release(timeout=timeout, check_url=UPDATE_CHECK_URL)
+    return str((rel or {}).get("version") or "")
 
 
 # ── Linux browser fix ──────────────────────────────────────────────────────────
