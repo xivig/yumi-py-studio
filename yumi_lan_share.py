@@ -83,18 +83,22 @@ except ImportError:          # used without the yumi_engine folder
         pass
 
 import collections
+import hashlib
 import hmac
 import http.cookies
 import http.server
 import ipaddress
 import json
+import os
 import queue
 import secrets
+import select
 import shutil
 import signal
 import socket
 import socketserver
 import ssl
+import stat
 import subprocess
 import sys
 import threading
@@ -109,6 +113,15 @@ from typing import Callable, Dict, List, Optional, Sequence
 IS_WINDOWS = sys.platform.startswith("win")
 
 NOVNC_RELEASE_URL = "https://github.com/novnc/noVNC/archive/refs/tags/v1.5.0.zip"
+NOVNC_ARCHIVE_SHA256 = "e93303cf02c41657b9fd4248cf0696614c03e2ffb1f2195c0a83c7e020828134"
+MAX_NOVNC_DOWNLOAD_BYTES = 16 * 1024 * 1024
+MAX_NOVNC_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
+NOVNC_DISALLOWED_EXTS = frozenset({
+    ".exe", ".dll", ".bat", ".cmd", ".ps1", ".psm1", ".psd1",
+    ".vbs", ".vbe", ".jse", ".wsf", ".wsh", ".msi", ".msp",
+    ".scr", ".pif", ".hta", ".cpl", ".reg", ".com", ".lnk",
+    ".so", ".dylib",
+})
 
 IDLE_REAP_SECONDS = 15 * 60   # kill a VM if no viewer reconnects within 15 min of the last one closing
 MAX_CONCURRENT_SESSIONS = 2   # deliberately small - this is a USB stick's worth of RAM/CPU
@@ -116,7 +129,64 @@ SESSION_COOKIE_NAME = "yumi_lan_session"
 DEFAULT_RATE_LIMIT_WINDOW = 60.0
 DEFAULT_RATE_LIMIT_MAX = 120
 DEFAULT_LAUNCH_RATE_LIMIT_MAX = 10
+DEFAULT_BOOTSTRAP_TTL_SECONDS = 120.0
+DEFAULT_WS_TOKEN_TTL_SECONDS = 300.0
 MAX_LAUNCH_BODY_BYTES = 16384
+
+
+def _compute_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def validate_novnc_zip_archive(
+    zip_path: Path,
+    *,
+    expected_sha256: Optional[str] = NOVNC_ARCHIVE_SHA256,
+    allow_unverified: bool = False,
+) -> str:
+    """Validate SHA-256 checksum, zip structure, size, symlinks, paths, and disallowed binaries."""
+    if not zip_path.is_file():
+        raise RuntimeError(f"Missing noVNC archive: {zip_path}")
+    actual_sha = _compute_sha256(zip_path).lower()
+    if expected_sha256:
+        exp = expected_sha256.strip().lower()
+        if not hmac.compare_digest(actual_sha, exp):
+            raise RuntimeError(
+                f"noVNC SHA-256 verification failed: expected {exp}, got {actual_sha}"
+            )
+    elif not allow_unverified:
+        raise RuntimeError("Trusted noVNC SHA-256 checksum required (allow_unverified=False)")
+
+    if not zipfile.is_zipfile(zip_path):
+        raise RuntimeError("Downloaded noVNC file is not a valid ZIP archive")
+
+    total_uncompressed = 0
+    has_vnc_html = False
+    with zipfile.ZipFile(zip_path) as zf:
+        for info in zf.infolist():
+            mode = (info.external_attr >> 16) & 0o170000
+            if stat.S_ISLNK(mode):
+                raise RuntimeError(f"Unsafe symlink entry in noVNC archive: {info.filename!r}")
+            norm_name = info.filename.replace("\\", "/")
+            if norm_name.startswith("/") or ".." in norm_name.split("/"):
+                raise RuntimeError(f"Unsafe zip entry path in noVNC archive: {info.filename!r}")
+            total_uncompressed += max(0, int(info.file_size))
+            if total_uncompressed > MAX_NOVNC_UNCOMPRESSED_BYTES:
+                raise RuntimeError("noVNC archive uncompressed size exceeds safety limit")
+            if not info.is_dir():
+                leaf = norm_name.rsplit("/", 1)[-1].lower()
+                if leaf == "vnc.html":
+                    has_vnc_html = True
+                ext = ("." + leaf.rsplit(".", 1)[-1]) if "." in leaf else ""
+                if ext in NOVNC_DISALLOWED_EXTS:
+                    raise RuntimeError(f"Disallowed file type in noVNC archive: {info.filename!r}")
+    if not has_vnc_html:
+        raise RuntimeError("noVNC archive missing vnc.html")
+    return actual_sha
 
 
 # ---------------------------------------------------------------------------
@@ -133,16 +203,11 @@ def novnc_present(base_dir: Path) -> bool:
     return (components_dir(base_dir) / "novnc" / "vnc.html").is_file()
 
 
-def make_fetch_novnc_job(base_dir: Path, download_to_file, DownloadError, DownloadCancelled):
-    """Returns a run_*(body, q)-shaped job function, ready to hand straight
-    to YumiApp._start_job() - matches the exact calling convention every
-    other job in yumi_gui.py uses (run_download_portableemu is the
-    reference this mirrors line-for-line: same .part-file handling, same
-    zipfile.is_zipfile() validation, same q.put({"type": "done", "rc": ...})
-    contract) rather than a bespoke callback API. _start_job() calls
-    fn(body, q) with a *real* queue.Queue - download_to_file() puts
-    progress/log messages directly onto it, so this needs to receive that
-    same q, not a synthesizeed one."""
+def make_fetch_novnc_job(base_dir: Path, download_to_file, DownloadError, DownloadCancelled,
+                         expected_sha256: Optional[str] = NOVNC_ARCHIVE_SHA256,
+                         allow_unverified: bool = False):
+    """Returns a run_*(body, q)-shaped job function verifying SHA-256, archive contents,
+    and performing atomic installation."""
 
     def job(body: dict, q) -> None:
         def log(msg, typ="log"):
@@ -151,12 +216,21 @@ def make_fetch_novnc_job(base_dir: Path, download_to_file, DownloadError, Downlo
         dest = components_dir(base_dir)
         tmp_dir = dest / "_tmp_download"
         tmp_dir.mkdir(exist_ok=True)
+        novnc_dest = dest / "novnc"
+        novnc_bak = dest / "novnc_bak"
         try:
             novnc_zip = tmp_dir / "novnc.zip.part"
             log("Downloading noVNC (browser VNC client)...")
             try:
-                download_to_file(NOVNC_RELEASE_URL, novnc_zip, q,
-                                  label="noVNC", cancel_event=body.get("cancel_event"))
+                import inspect
+                dl_kw = {"label": "noVNC", "cancel_event": body.get("cancel_event")}
+                try:
+                    sig = inspect.signature(download_to_file)
+                    if "max_bytes" in sig.parameters:
+                        dl_kw["max_bytes"] = MAX_NOVNC_DOWNLOAD_BYTES
+                except (TypeError, ValueError):
+                    pass
+                download_to_file(NOVNC_RELEASE_URL, novnc_zip, q, **dl_kw)
             except DownloadCancelled:
                 log("Cancelled.", "warn")
                 q.put({"type": "done", "rc": 2})
@@ -173,6 +247,14 @@ def make_fetch_novnc_job(base_dir: Path, download_to_file, DownloadError, Downlo
                 q.put({"type": "done", "rc": 1})
                 return
 
+            log("Verifying noVNC SHA-256 checksum & archive safety...")
+            sha = validate_novnc_zip_archive(
+                novnc_zip,
+                expected_sha256=expected_sha256,
+                allow_unverified=allow_unverified,
+            )
+            log(f"Verified noVNC SHA-256: {sha}")
+
             log("Extracting noVNC...")
             extract_dir = tmp_dir / "extracted"
             extract_dir.mkdir(parents=True, exist_ok=True)
@@ -185,20 +267,28 @@ def make_fetch_novnc_job(base_dir: Path, download_to_file, DownloadError, Downlo
                     except ValueError:
                         raise RuntimeError(f"Unsafe zip entry path in noVNC archive: {info.filename!r}")
                 zf.extractall(extract_dir)
-            extracted = next(extract_dir.iterdir())  # github zip -> single top-level "noVNC-1.5.0/" dir
+            extracted = next(extract_dir.iterdir())  # github zip -> single top-level dir
+            if not (extracted / "vnc.html").is_file():
+                raise RuntimeError("Extracted noVNC root is missing vnc.html")
 
-            novnc_dest = dest / "novnc"
+            # Atomic directory swap preserving prior working novnc until verified
+            if novnc_bak.exists():
+                shutil.rmtree(novnc_bak, ignore_errors=True)
             if novnc_dest.exists():
-                shutil.rmtree(novnc_dest)
-            shutil.move(str(extracted), str(novnc_dest))
+                shutil.move(str(novnc_dest), str(novnc_bak))
+            try:
+                shutil.move(str(extracted), str(novnc_dest))
+                write_launcher_html(base_dir)
+            except Exception:
+                if novnc_dest.exists():
+                    shutil.rmtree(novnc_dest, ignore_errors=True)
+                if novnc_bak.exists():
+                    shutil.move(str(novnc_bak), str(novnc_dest))
+                raise
+            finally:
+                if novnc_bak.exists():
+                    shutil.rmtree(novnc_bak, ignore_errors=True)
 
-            if not (novnc_dest / "vnc.html").is_file():
-                log("Extracted noVNC but vnc.html is missing - the release "
-                    "layout may have changed.", "error")
-                q.put({"type": "done", "rc": 1})
-                return
-
-            write_launcher_html(base_dir)
             log("noVNC installed.", "success")
             q.put({"type": "done", "rc": 0})
         except Exception as exc:
@@ -224,20 +314,18 @@ def _import_websockify():
 
 class _ThreadSafeWebSocketProxy:
     """Wraps websockify's WebSocketProxy so start_server() can run on a
-    background thread. WebSocketProxy.start_server() unconditionally calls
-    signal.signal() for SIGINT/SIGTERM/SIGCHLD, which raises ValueError off
-    the main thread - safe to no-op here since we manage this proxy's
-    lifecycle ourselves (see stop()), not via OS signals."""
+    background thread, bound strictly to 127.0.0.1 so remote clients can only
+    reach VNC through the authenticated HTTP(S) /websockify relay."""
 
     def __init__(self, listen_port: int, target_host: str, target_port: int,
-                 listen_host: str = "0.0.0.0",
+                 listen_host: str = "127.0.0.1",
                  log: Optional[Callable[[str], None]] = None):
         WebSocketProxy = _import_websockify()
-        self.listen_host = listen_host
+        self.listen_host = "127.0.0.1" if listen_host in ("", "0.0.0.0", None) else listen_host
         self._impl = WebSocketProxy(
-            listen_host=listen_host, listen_port=listen_port,
+            listen_host=self.listen_host, listen_port=listen_port,
             target_host=target_host, target_port=target_port,
-            run_once=True,      # exactly one browser tab per VM session - see module docstring
+            run_once=True,      # single connection; HTTP relay enforces concurrency & auth
             daemon=False,
         )
         self._thread: Optional[threading.Thread] = None
@@ -336,9 +424,69 @@ class VmSession:
     last_seen: float = field(default_factory=time.time)
     proxy: Optional[_ThreadSafeWebSocketProxy] = None
     ws_port: Optional[int] = None
+    session_id: str = field(default_factory=lambda: secrets.token_urlsafe(12))
+    ws_token: str = field(default_factory=lambda: secrets.token_urlsafe(24))
+    ws_token_expires_at: float = field(default_factory=lambda: time.time() + DEFAULT_WS_TOKEN_TTL_SECONDS)
+    ws_active: bool = False
+    ws_client_ip: str = ""
 
     def qemu_alive(self) -> bool:
         return self.qemu_proc.poll() is None
+
+
+def _find_openssl_binary() -> Optional[str]:
+    found = shutil.which("openssl")
+    if found:
+        return found
+    if IS_WINDOWS:
+        for cand in (
+            r"C:\Program Files\Git\usr\bin\openssl.exe",
+            r"C:\Program Files\Git\mingw64\bin\openssl.exe",
+            r"C:\Program Files (x86)\Git\usr\bin\openssl.exe",
+            r"C:\Program Files\OpenSSL-Win64\bin\openssl.exe",
+        ):
+            if os.path.isfile(cand):
+                return cand
+    return None
+
+
+def ensure_local_tls_cert(cert_dir: Path, hosts: Sequence[str] = ("127.0.0.1", "localhost")) -> Optional[tuple[Path, Path]]:
+    """Provision a local self-signed TLS certificate/key pair using OpenSSL when present."""
+    cert_dir.mkdir(parents=True, exist_ok=True)
+    cert_path = cert_dir / "lan_share.crt"
+    key_path = cert_dir / "lan_share.key"
+    if cert_path.is_file() and key_path.is_file():
+        return cert_path, key_path
+    openssl_bin = _find_openssl_binary()
+    if not openssl_bin:
+        return None
+    san_items = []
+    for h in hosts:
+        if not h:
+            continue
+        try:
+            ipaddress.ip_address(h)
+            san_items.append(f"IP:{h}")
+        except ValueError:
+            san_items.append(f"DNS:{h}")
+    san_str = ",".join(dict.fromkeys(san_items)) or "IP:127.0.0.1,DNS:localhost"
+    cmd_base = [
+        openssl_bin, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", str(key_path), "-out", str(cert_path),
+        "-days", "30", "-subj", "/CN=yumi-lan-share",
+    ]
+    for extra in (["-addext", f"subjectAltName={san_str}"], []):
+        try:
+            proc = subprocess.run(cmd_base + extra, capture_output=True, text=True, timeout=15)
+            if proc.returncode == 0 and cert_path.is_file() and key_path.is_file():
+                try:
+                    os.chmod(key_path, 0o600)
+                except OSError:
+                    ignored()
+                return cert_path, key_path
+        except Exception:
+            ignored()
+    return None
 
 
 class _ReusableThreadingTCPServer(socketserver.ThreadingTCPServer):
@@ -397,7 +545,12 @@ class LanShareServer:
                  allowed_networks: Optional[Sequence] = None,
                  rate_limit_window: float = DEFAULT_RATE_LIMIT_WINDOW,
                  rate_limit_max: int = DEFAULT_RATE_LIMIT_MAX,
-                 launch_rate_limit_max: int = DEFAULT_LAUNCH_RATE_LIMIT_MAX):
+                 launch_rate_limit_max: int = DEFAULT_LAUNCH_RATE_LIMIT_MAX,
+                 use_tls: bool = False,
+                 tls_certfile: Optional[Path] = None,
+                 tls_keyfile: Optional[Path] = None,
+                 bootstrap_ttl: float = DEFAULT_BOOTSTRAP_TTL_SECONDS,
+                 ws_token_ttl: float = DEFAULT_WS_TOKEN_TTL_SECONDS):
         self.drive = drive
         # "" while self.drive is still the volume LAN Share started on, else a
         # reason. VMs launched here write to the drive (VM disks, persistence).
@@ -423,9 +576,16 @@ class LanShareServer:
         self.rate_limit_window = float(rate_limit_window)
         self.rate_limit_max = int(rate_limit_max)
         self.launch_rate_limit_max = int(launch_rate_limit_max)
+        self.use_tls = bool(use_tls or (tls_certfile and tls_keyfile))
+        self.tls_certfile = Path(tls_certfile) if tls_certfile else None
+        self.tls_keyfile = Path(tls_keyfile) if tls_keyfile else None
+        self.is_tls = False
+        self.bootstrap_ttl = float(bootstrap_ttl)
+        self.ws_token_ttl = float(ws_token_ttl)
 
         self._session_token: str = auth_token if auth_token else secrets.token_urlsafe(24)
         self._auth_active: bool = True
+        self._bootstrap_tokens: Dict[str, float] = {}
         self._rate_lock = threading.Lock()
         self._rate_buckets: Dict[tuple, collections.deque] = {}
 
@@ -441,14 +601,80 @@ class LanShareServer:
         return self._session_token if self._auth_active else ""
 
     def rotate_token(self) -> str:
-        self._session_token = secrets.token_urlsafe(24)
-        self._auth_active = True
-        return self._session_token
+        with self._lock:
+            self._session_token = secrets.token_urlsafe(24)
+            self._auth_active = True
+            self._bootstrap_tokens.clear()
+            return self._session_token
 
     def verify_token(self, candidate: Optional[str]) -> bool:
         if not self._auth_active or not self._session_token or not candidate:
             return False
         return hmac.compare_digest(candidate, self._session_token)
+
+    def issue_bootstrap_token(self, ttl_seconds: Optional[float] = None) -> str:
+        ttl = self.bootstrap_ttl if ttl_seconds is None else float(ttl_seconds)
+        code = secrets.token_urlsafe(24)
+        now = time.monotonic()
+        with self._lock:
+            self._bootstrap_tokens = {
+                k: exp for k, exp in self._bootstrap_tokens.items() if exp > now
+            }
+            self._bootstrap_tokens[code] = now + max(1.0, ttl)
+        return code
+
+    def consume_bootstrap_token(self, candidate: Optional[str]) -> bool:
+        if not self._auth_active or not candidate:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            exp = self._bootstrap_tokens.pop(candidate, None)
+        if exp is None or exp < now:
+            return False
+        return True
+
+    def authorize_ws_upgrade(
+        self,
+        *,
+        ws_token: Optional[str],
+        auth_token: Optional[str],
+        client_ip: str,
+    ) -> tuple[int, str, Optional[VmSession]]:
+        if self._stopping.is_set() or not self._auth_active:
+            return 503, "LAN Share server is shutting down", None
+        if not is_lan_client_ip(client_ip, self.allowed_networks):
+            return 403, "Access restricted to local network", None
+        if not self.verify_token(auth_token):
+            return 401, "Valid authenticated LAN Share session required for WebSocket", None
+        if not ws_token:
+            return 401, "Missing per-session WebSocket token", None
+        now = time.time()
+        with self._lock:
+            matched: Optional[VmSession] = None
+            for sess in self.sessions.values():
+                if sess.ws_token and hmac.compare_digest(sess.ws_token, ws_token):
+                    matched = sess
+                    break
+            if matched is None or not matched.qemu_alive():
+                return 401, "Invalid or unknown WebSocket session token", None
+            if now > matched.ws_token_expires_at:
+                return 401, "Expired WebSocket session token", None
+            if matched.ws_active:
+                return 409, "A viewer is already connected to this VM console", None
+            matched.ws_active = True
+            matched.ws_client_ip = client_ip
+            matched.last_seen = now
+            # Single-use token: consume immediately on upgrade
+            matched.ws_token = ""
+            if not matched.proxy or not matched.proxy.alive():
+                self._attach_proxy(matched)
+            return 200, "OK", matched
+
+    def release_ws_session(self, session: VmSession) -> None:
+        with self._lock:
+            session.ws_active = False
+            session.ws_client_ip = ""
+            session.last_seen = time.time()
 
     def _allow_rate(self, client_ip: str, bucket: str, limit: int) -> tuple[bool, int]:
         if limit <= 0 or self.rate_limit_window <= 0:
@@ -533,27 +759,30 @@ class LanShareServer:
             def _client_ip(self) -> str:
                 return self.client_address[0] if self.client_address else ""
 
-            def _extract_token(self) -> tuple[Optional[str], bool]:
+            def _extract_token(self) -> Optional[str]:
                 hdr = self.headers.get("X-YUMI-Token")
                 if hdr:
-                    return hdr.strip(), False
+                    return hdr.strip()
                 auth = self.headers.get("Authorization", "")
                 if auth.lower().startswith("bearer "):
-                    return auth[7:].strip(), False
-                parsed = urllib.parse.urlparse(self.path)
-                qs = urllib.parse.parse_qs(parsed.query)
-                if "token" in qs and qs["token"]:
-                    return qs["token"][0], True
+                    return auth[7:].strip()
                 raw_cookie = self.headers.get("Cookie", "")
                 if raw_cookie:
                     jar = http.cookies.SimpleCookie()
                     try:
                         jar.load(raw_cookie)
                         if SESSION_COOKIE_NAME in jar:
-                            return jar[SESSION_COOKIE_NAME].value, False
+                            return jar[SESSION_COOKIE_NAME].value
                     except http.cookies.CookieError:
                         pass
-                return None, False
+                return None
+
+            def _session_cookie_header(self) -> str:
+                secure = "; Secure" if server.is_tls else ""
+                return (
+                    f"{SESSION_COOKIE_NAME}={server._session_token}; "
+                    f"HttpOnly; SameSite=Strict{secure}; Path=/"
+                )
 
             def _guard_request(self, *, bucket: str = "http", limit: Optional[int] = None,
                                require_auth: bool = True) -> bool:
@@ -571,15 +800,10 @@ class LanShareServer:
                                extra_headers={"Retry-After": str(retry_after)})
                     return False
                 if require_auth:
-                    token, from_query = self._extract_token()
+                    token = self._extract_token()
                     if not server.verify_token(token):
                         self._unauthorized(is_api=urllib.parse.urlparse(self.path).path.startswith("/api/"))
                         return False
-                    if from_query and server._session_token:
-                        self._pending_cookie_header = (
-                            f"{SESSION_COOKIE_NAME}={server._session_token}; "
-                            "HttpOnly; SameSite=Strict; Path=/"
-                        )
                 return True
 
             def _unauthorized(self, is_api: bool):
@@ -599,10 +823,113 @@ class LanShareServer:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def _relay_websocket(self, session: VmSession):
+                self.close_connection = True
+                upstream: Optional[socket.socket] = None
+                try:
+                    # Wait briefly if loopback websockify thread is still binding
+                    deadline = time.time() + 2.0
+                    while True:
+                        try:
+                            upstream = socket.create_connection(("127.0.0.1", session.ws_port), timeout=5.0)
+                            break
+                        except OSError:
+                            if time.time() >= deadline:
+                                raise
+                            time.sleep(0.05)
+
+                    # Reconstruct HTTP/1.1 WebSocket upgrade handshake for loopback websockify
+                    req_lines = [f"GET {self.path} HTTP/1.1"]
+                    has_host = False
+                    for hk, hv in self.headers.items():
+                        low = hk.lower()
+                        if low in ("cookie", "x-yumi-token", "authorization"):
+                            continue
+                        if low == "host":
+                            has_host = True
+                            req_lines.append(f"Host: 127.0.0.1:{session.ws_port}")
+                        else:
+                            req_lines.append(f"{hk}: {hv}")
+                    if not has_host:
+                        req_lines.append(f"Host: 127.0.0.1:{session.ws_port}")
+                    raw_req = ("\r\n".join(req_lines) + "\r\n\r\n").encode("latin-1", errors="ignore")
+                    upstream.sendall(raw_req)
+
+                    client_sock = self.connection
+                    client_sock.settimeout(None)
+                    upstream.settimeout(None)
+
+                    while not server._stopping.is_set() and server._auth_active:
+                        # Drain any buffered TLS plaintext before polling the underlying fd
+                        while hasattr(client_sock, "pending") and client_sock.pending() > 0:
+                            chunk = client_sock.recv(16384)
+                            if not chunk:
+                                return
+                            upstream.sendall(chunk)
+                        rlist, _, _ = select.select([client_sock, upstream], [], [], 1.0)
+                        if not rlist:
+                            continue
+                        if client_sock in rlist:
+                            chunk = client_sock.recv(16384)
+                            if not chunk:
+                                return
+                            upstream.sendall(chunk)
+                        if upstream in rlist:
+                            chunk = upstream.recv(16384)
+                            if not chunk:
+                                return
+                            client_sock.sendall(chunk)
+                except Exception as exc:
+                    server.log(f"[ws-relay] connection closed: {exc}")
+                finally:
+                    if upstream is not None:
+                        try:
+                            upstream.close()
+                        except Exception:
+                            ignored()
+                    server.release_ws_session(session)
+
             # -- routing ---------------------------------------------------------
             def do_GET(self):
                 parsed = urllib.parse.urlparse(self.path)
                 path_only = parsed.path
+                qs = urllib.parse.parse_qs(parsed.query)
+
+                if path_only == "/websockify":
+                    if not self._guard_request(bucket="ws", limit=server.rate_limit_max, require_auth=False):
+                        return
+                    ws_tok = (qs.get("ws_token") or [None])[0] or self.headers.get("X-YUMI-WS-Token")
+                    auth_tok = self._extract_token()
+                    st_code, err_msg, session = server.authorize_ws_upgrade(
+                        ws_token=ws_tok,
+                        auth_token=auth_tok,
+                        client_ip=self._client_ip(),
+                    )
+                    if st_code != 200 or session is None:
+                        self._json(st_code, {"ok": False, "error": err_msg})
+                        return
+                    self._relay_websocket(session)
+                    return
+
+                # Single-use QR bootstrap exchange: trade ?bootstrap=... -> HttpOnly Secure cookie + 303 redirect
+                if path_only == "/" and "bootstrap" in qs and qs["bootstrap"]:
+                    if not self._guard_request(bucket="http", limit=server.rate_limit_max, require_auth=False):
+                        return
+                    code = qs["bootstrap"][0]
+                    if not server.consume_bootstrap_token(code):
+                        self._unauthorized(is_api=False)
+                        return
+                    self._pending_cookie_header = self._session_cookie_header()
+                    next_loc = "/"
+                    if "launch" in qs and qs["launch"]:
+                        next_loc = "/?launch=" + urllib.parse.quote(qs["launch"][0], safe="")
+                    self.send_response(303)
+                    self.send_header("Location", next_loc)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+
                 if path_only.startswith("/api/launch"):
                     if not self._guard_request(bucket="http", limit=server.rate_limit_max):
                         return
@@ -617,8 +944,8 @@ class LanShareServer:
                 if path_only.startswith("/api/catalog"):
                     return self._api_catalog()
                 if path_only == "/":
-                    qs = self.path[len(path_only):]
-                    self.path = "/vnc_launcher.html" + qs
+                    qs_raw = self.path[len(path_only):]
+                    self.path = "/vnc_launcher.html" + qs_raw
                 return super().do_GET()
 
             def do_POST(self):
@@ -676,12 +1003,37 @@ class LanShareServer:
                     return
                 try:
                     session = server.launch(key)
-                    self._json(200, {"ok": True, "ws_port": session.ws_port})
+                    ws_tok = session.ws_token
+                    ws_path = f"websockify?ws_token={urllib.parse.quote(ws_tok, safe='')}"
+                    self._json(200, {
+                        "ok": True,
+                        "ws_token": ws_tok,
+                        "ws_path": ws_path,
+                    })
                 except Exception as exc:
                     self._json(400, {"ok": False, "error": str(exc)})
 
         self._httpd = _ReusableThreadingTCPServer((self.bind_host, port), Handler)
         self._httpd.daemon_threads = True
+        self.is_tls = False
+        if self.use_tls:
+            cert_p = self.tls_certfile
+            key_p = self.tls_keyfile
+            if not (cert_p and key_p and cert_p.is_file() and key_p.is_file()):
+                hosts = ["127.0.0.1", "localhost"]
+                if not self.localhost_only:
+                    hosts.append(_lan_ip())
+                pair = ensure_local_tls_cert(components_dir(self.base_dir) / "tls", hosts)
+                if pair is None:
+                    self._httpd.server_close()
+                    self._httpd = None
+                    raise RuntimeError("HTTPS requested but OpenSSL is unavailable to generate a certificate")
+                cert_p, key_p = pair
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(certfile=str(cert_p), keyfile=str(key_p))
+            self._httpd.socket = ctx.wrap_socket(self._httpd.socket, server_side=True)
+            self.is_tls = True
+
         self.http_port = self._httpd.server_address[1]
         threading.Thread(target=self._httpd.serve_forever, daemon=True).start()
         self._reaper_thread = threading.Thread(target=self._reap_loop, daemon=True)
@@ -692,13 +1044,16 @@ class LanShareServer:
     def lan_link(self) -> str:
         if not self.http_port or not self._auth_active or not self._session_token:
             return ""
+        scheme = "https" if self.is_tls else "http"
         host = "127.0.0.1" if self.localhost_only else _lan_ip()
-        return f"http://{host}:{self.http_port}/?token={urllib.parse.quote(self._session_token, safe='')}"
+        code = self.issue_bootstrap_token()
+        return f"{scheme}://{host}:{self.http_port}/?bootstrap={urllib.parse.quote(code, safe='')}"
 
     def stop(self):
         self._stopping.set()
         self._auth_active = False
         self._session_token = ""
+        self._bootstrap_tokens.clear()
         with self._rate_lock:
             self._rate_buckets.clear()
         with self._lock:
@@ -716,6 +1071,7 @@ class LanShareServer:
                 ignored()
             self._httpd = None
         self.http_port = None
+        self.is_tls = False
 
     # -- session management ---------------------------------------------------
 
@@ -723,11 +1079,12 @@ class LanShareServer:
         with self._lock:
             existing = self.sessions.get(entry_key)
             if existing and existing.qemu_alive():
+                if existing.ws_active:
+                    raise RuntimeError("A browser viewer is already connected to this VM session.")
                 existing.last_seen = time.time()
+                existing.ws_token = secrets.token_urlsafe(24)
+                existing.ws_token_expires_at = time.time() + self.ws_token_ttl
                 if not existing.proxy or not existing.proxy.alive():
-                    # QEMU is still running (viewer closed earlier) - just
-                    # spin up a fresh proxy thread for the reconnect rather
-                    # than restarting the whole VM.
                     self._attach_proxy(existing)
                 return existing
 
@@ -926,7 +1283,7 @@ class LanShareServer:
         proxy = _ThreadSafeWebSocketProxy(
             listen_port=ws_port, target_host="127.0.0.1",
             target_port=5900 + session.vnc_display,
-            listen_host=self.bind_host,
+            listen_host="127.0.0.1",
             log=self.log,
         )
         proxy.start()
@@ -1007,10 +1364,7 @@ function badgeFor(item) {
   return "";
 }
 function apiHeaders(extra) {
-  const token = new URLSearchParams(location.search).get("token");
-  const h = Object.assign({}, extra || {});
-  if (token) h["X-YUMI-Token"] = token;
-  return h;
+  return Object.assign({}, extra || {});
 }
 async function loadCatalog() {
   const res = await fetch(`/api/catalog`, {
@@ -1053,7 +1407,10 @@ async function launch(key) {
   const data = await res.json();
   if (!res.ok || !data.ok) { alert(data.error || "Launch failed"); return; }
   const frame = document.getElementById("vnc");
-  frame.src = `/vnc.html?autoconnect=true&resize=scale&port=${data.ws_port}`;
+  const wsPort = location.port || (location.protocol === "https:" ? 443 : 80);
+  const wsPath = data.ws_path || ("websockify?ws_token=" + encodeURIComponent(data.ws_token || ""));
+  const encFlag = location.protocol === "https:" ? "&encrypt=1" : "";
+  frame.src = `/vnc.html?autoconnect=true&resize=scale&port=${wsPort}${encFlag}&path=${encodeURIComponent(wsPath)}`;
   frame.style.display = "block";
   frame.scrollIntoView({behavior: "smooth"});
 }

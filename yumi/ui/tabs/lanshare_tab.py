@@ -85,6 +85,16 @@ class LanShareTabMixin:
         self._lanshare_localhost_cb.pack(side="left", padx=(12, 0))
         add_tooltip(self._lanshare_localhost_cb,
                     "Bind only to 127.0.0.1 (this PC only) instead of your LAN IP.")
+        self._lanshare_tls_var = tk.BooleanVar(value=True)
+        self._lanshare_tls_cb = tk.Checkbutton(
+            row, text="Encrypt (HTTPS)",
+            variable=self._lanshare_tls_var,
+            bg=C["panel"], fg=C["text"], selectcolor=C["panel2"],
+            activebackground=C["panel"], activeforeground=C["text"],
+            font=UF(9), highlightthickness=0, bd=0)
+        self._lanshare_tls_cb.pack(side="left", padx=(12, 0))
+        add_tooltip(self._lanshare_tls_cb,
+                    "Use HTTPS with a locally generated self-signed TLS certificate and Secure cookies.")
 
         url_outer = RoundedCard(ctrl_box, bg=C["panel2"], border=C["border"],
                                 outer_bg=C["panel"], radius=scaled(8), pad=3)
@@ -98,8 +108,8 @@ class LanShareTabMixin:
         self._lanshare_url_lbl.pack(side="left", pady=6)
         self._lanshare_url_lbl.bind(
             "<Button-1>",
-            lambda _e: getattr(self, "_lanshare_base_url", None)
-            and _open_url(self._lanshare_base_url))
+            lambda _e: self._lanshare_current_link()
+            and _open_url(self._lanshare_current_link()))
         add_tooltip(self._lanshare_url_lbl,
                     "Click to open, or visit this on another device on the "
                     "same network (phone, laptop, etc.) to see and launch "
@@ -155,6 +165,9 @@ class LanShareTabMixin:
         self._post_ui(self._lanshare_refresh_access)
         if hasattr(self, "_lanshare_localhost_cb"):
             self._lanshare_localhost_cb.configure(
+                state="disabled" if running else "normal")
+        if hasattr(self, "_lanshare_tls_cb"):
+            self._lanshare_tls_cb.configure(
                 state="disabled" if running else "normal")
         if running:
             self._lanshare_start_btn.pack_forget()
@@ -240,6 +253,15 @@ class LanShareTabMixin:
         _lan_vol = self._vol_id_for_path(drive_path)
         localhost_only = bool(getattr(self, "_lanshare_localhost_var", None)
                               and self._lanshare_localhost_var.get())
+        wants_tls = bool(getattr(self, "_lanshare_tls_var", None) and self._lanshare_tls_var.get())
+        cert_pair = None
+        if wants_tls:
+            hosts = ["127.0.0.1", "localhost"]
+            if not localhost_only:
+                hosts.append(lan._lan_ip())
+            cert_pair = lan.ensure_local_tls_cert(lan.components_dir(base_dir) / "tls", hosts)
+            if cert_pair is None:
+                self._lanshare_log("HTTPS self-signed certificate unavailable (OpenSSL not found) - starting HTTP with local cookie auth.")
         self._lan_server = lan.LanShareServer(
             drive=drive_path,
             drive_guard=lambda: check_volume(_lan_vol, drive_path),
@@ -259,6 +281,9 @@ class LanShareTabMixin:
             log=self._lanshare_log,
             resolve_accel=_resolve_accel,
             localhost_only=localhost_only,
+            use_tls=bool(cert_pair),
+            tls_certfile=cert_pair[0] if cert_pair else None,
+            tls_keyfile=cert_pair[1] if cert_pair else None,
         )
         self._lan_mod = lan
         self._lan_server.start_http(localhost_only=localhost_only)
@@ -367,16 +392,13 @@ class LanShareTabMixin:
                           small=True).pack(side="right", padx=12)
 
     def _on_lanshare_launch_click(self, entry: dict):
-        # Opens the launcher page itself, deep-linked to auto-launch this
-        # entry - the page's own JS (see LAUNCHER_HTML in yumi_lan_share.py)
-        # reads ?launch=<key> and calls /api/launch + shows the VNC viewer
-        # on load. Keeps a single launch path (the page) instead of this
-        # button triggering its own separate local launch()+messagebox.
-        base_url = getattr(self, "_lanshare_base_url", None)
-        if not base_url:
+        # Opens the launcher page itself with a fresh single-use bootstrap token,
+        # deep-linked to auto-launch this entry.
+        fresh_url = self._lanshare_current_link()
+        if not fresh_url:
             messagebox.showerror("Not running", "Start LAN Share first.")
             return
         from urllib.parse import quote
-        sep = "&" if "?" in base_url else "?"
-        _open_url(f"{base_url}{sep}launch={quote(entry['key'], safe='')}")
+        sep = "&" if "?" in fresh_url else "?"
+        _open_url(f"{fresh_url}{sep}launch={quote(entry['key'], safe='')}")
 

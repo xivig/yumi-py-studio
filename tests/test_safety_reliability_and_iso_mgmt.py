@@ -359,6 +359,103 @@ class TestIsoDownloadManagementAndMirrors(unittest.TestCase):
         self.assertTrue(dest_iso.is_file())
         self.assertEqual(hashlib.sha256(dest_iso.read_bytes()).hexdigest(), expected_sha)
 
+    def test_wipe_drive_reconfirms_identity_validates_layout_and_handles_cancel(self):
+        import threading
+
+        # 1. Pre-clean identity shift aborts before diskpart runs
+        q1 = queue.Queue()
+        fake_fp = {"disk": 9, "size": 16 * 1024**3, "model": "MockUSB", "serial": "SER123"}
+        with mock.patch("yumi_engine.jobs.IS_WINDOWS", True), \
+             mock.patch("yumi_engine.jobs._guard_job_target", return_value=fake_fp), \
+             mock.patch("yumi_engine.jobs._win32_lock_and_dismount_letter", return_value=None), \
+             mock.patch("yumi_engine.jobs._check_target", return_value=(False, "Disk shifted", None)), \
+             mock.patch("yumi_engine.jobs._popen") as mock_dp:
+            jobs.run_wipe({"device": "Z:", "fs": "exFAT", "label": "YUMI"}, q1)
+        mock_dp.assert_not_called()
+        msgs1 = _drain(q1)
+        self.assertTrue(any(m.get("type") == "done" and m.get("rc") == 1 for m in msgs1))
+
+        # 2. Pre-set cancel_event stops wipe cleanly as rc=2 (CANCELLED) without calling diskpart
+        ev = threading.Event()
+        ev.set()
+        q2 = queue.Queue()
+        jobs.run_wipe({"device": "Z:", "cancel_event": ev}, q2)
+        msgs2 = _drain(q2)
+        self.assertTrue(any(m.get("type") == "done" and m.get("rc") == 2 for m in msgs2))
+
+        # 3. Post-format empty partition layout fails closed
+        q3 = queue.Queue()
+
+        class _FakeProc:
+            returncode = 0
+            stdout = iter(["DiskPart succeeded.\n"])
+            def wait(self): return 0
+
+        with mock.patch("yumi_engine.jobs.IS_WINDOWS", True), \
+             mock.patch("yumi_engine.jobs._guard_job_target", return_value=fake_fp), \
+             mock.patch("yumi_engine.jobs._win32_lock_and_dismount_letter", return_value=None), \
+             mock.patch("yumi_engine.jobs._check_target", return_value=(True, "ok", fake_fp)), \
+             mock.patch("yumi_engine.jobs._wait_for_disk_volume", return_value=True), \
+             mock.patch("yumi_engine.jobs._popen", return_value=_FakeProc()), \
+             mock.patch("yumi_engine.jobs._windows_partition_layout", return_value=[]):
+            jobs.run_wipe({"device": "Z:", "fs": "exFAT", "label": "YUMI"}, q3)
+        msgs3 = _drain(q3)
+        self.assertTrue(any(m.get("type") == "done" and m.get("rc") == 1 for m in msgs3))
+
+    def test_restore_flash_and_clone_enforce_preclean_reconfirmation_and_cancel_state(self):
+        import threading
+        import yumi_engine.imaging as imaging
+
+        img = self.root / "disk_img.bin"
+        img.write_bytes(b"RAWIMAGE" * 4096)
+
+        # 1. Pre-clean target shift aborts flash_image BEFORE _diskpart_clean_disk is called
+        q_shift = queue.Queue()
+        fake_fp = {"disk": 8, "size": 64 * 1024**2, "model": "MockFlash", "serial": "FLASH1"}
+        with mock.patch("yumi_engine.imaging.IS_WINDOWS", True), \
+             mock.patch("yumi_engine.imaging.is_elevated", return_value=True), \
+             mock.patch("yumi_engine.imaging._guard_job_target", side_effect=[fake_fp, None]), \
+             mock.patch("yumi_engine.imaging._diskpart_clean_disk") as mock_clean:
+            imaging.run_flash_image({"device": "8", "imgPath": str(img), "driveBytes": 64 * 1024**2}, q_shift)
+        mock_clean.assert_not_called()
+        self.assertTrue(any(m.get("type") == "done" and m.get("rc") == 1 for m in _drain(q_shift)))
+
+        # 2. Pre-clean serial shift aborts clone BEFORE _diskpart_clean_disk runs
+        q_clone = queue.Queue()
+        with mock.patch("yumi_engine.imaging.IS_WINDOWS", True), \
+             mock.patch("yumi_engine.imaging.is_elevated", return_value=True), \
+             mock.patch("yumi_engine.imaging._guard_job_target", return_value=fake_fp), \
+             mock.patch("yumi_engine.imaging._check_target", return_value=(True, "ok", fake_fp)), \
+             mock.patch("yumi_engine.imaging._windows_disk_identity_by_index", return_value={"serial": "WRONG_DISK"}), \
+             mock.patch("yumi_engine.imaging._diskpart_clean_disk") as mock_clean_clone:
+            imaging.run_clone_drive(
+                {
+                    "srcDevice": "7",
+                    "dstDevice": "8",
+                    "srcBytes": 32 * 1024**2,
+                    "dstBytes": 64 * 1024**2,
+                    "expectedSerial": "EXPECTED123",
+                },
+                q_clone,
+            )
+        mock_clean_clone.assert_not_called()
+        self.assertTrue(any(m.get("type") == "done" and m.get("rc") == 1 for m in _drain(q_clone)))
+
+        # 3. Mid-execution cancel_event records rc=2 (CANCELLED), never rc=0
+        ev = threading.Event()
+        ev.set()
+        q_cancel = queue.Queue()
+        with mock.patch("yumi_engine.imaging.IS_WINDOWS", True), \
+             mock.patch("yumi_engine.imaging.is_elevated", return_value=True), \
+             mock.patch("yumi_engine.imaging._guard_job_target", return_value=fake_fp):
+            imaging.run_clone_drive(
+                {"srcDevice": "7", "dstDevice": "8", "cancel_event": ev},
+                q_cancel,
+            )
+        msgs_cancel = _drain(q_cancel)
+        self.assertTrue(any(m.get("type") == "done" and m.get("rc") == 2 for m in msgs_cancel))
+        self.assertFalse(any(m.get("type") == "done" and m.get("rc") == 0 for m in msgs_cancel))
+
 
 if __name__ == "__main__":
     unittest.main()

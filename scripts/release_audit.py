@@ -91,10 +91,12 @@ def audit_repository(root: Path = ROOT) -> list[str]:
         except Exception as exc:
             errors.append(f"Invalid JSON in {jf}: {exc}")
 
-    # Security control sanity checks in source
+    # Structural source presence checks (supplementary to behavioral tests in tests/)
     lan_txt = (root / "yumi_lan_share.py").read_text(encoding="utf-8", errors="replace")
-    if "token_urlsafe" not in lan_txt or "do_POST" not in lan_txt:
-        errors.append("yumi_lan_share.py missing token auth or POST enforcement")
+    if ("token_urlsafe" not in lan_txt or "do_POST" not in lan_txt
+            or "authorize_ws_upgrade" not in lan_txt
+            or "validate_novnc_zip_archive" not in lan_txt):
+        errors.append("yumi_lan_share.py missing token/POST/WebSocket auth or noVNC integrity validation")
 
     qemu_txt = (root / "fetch_qemu.py").read_text(encoding="utf-8", errors="replace")
     if "verify_sha256" not in qemu_txt or "validate_qemu_zip_archive" not in qemu_txt:

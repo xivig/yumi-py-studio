@@ -127,12 +127,31 @@ class TestLanShareSecurity(unittest.TestCase):
         self.assertEqual(st_ok, 200)
         self.assertEqual(len(json.loads(raw_ok)["items"]), 1)
 
-    def test_query_token_sets_httponly_cookie_and_launch_enforces_post(self):
-        st, hdrs, _ = self._req("GET", f"/?token={self.srv.session_token}")
-        self.assertEqual(st, 200)
+    def test_bootstrap_cookie_exchange_rejects_url_session_token_and_enforces_post(self):
+        # Long-lived ?token= in URL query must be rejected
+        st_url_tok, _, _ = self._req("GET", f"/?token={self.srv.session_token}")
+        self.assertEqual(st_url_tok, 401)
+
+        # Short-lived ?bootstrap= issues HttpOnly SameSite=Strict cookie + 303 redirect and is single-use
+        link = self.srv.lan_link()
+        self.assertIn("?bootstrap=", link)
+        self.assertNotIn(self.srv.session_token, link)
+        boot_path = "/" + link.split("/", 3)[3]
+        st, hdrs, _ = self._req("GET", boot_path)
+        self.assertEqual(st, 303)
+        self.assertEqual(hdrs.get("Location"), "/")
         set_cookie = next((v for k, v in hdrs.items() if k.lower() == "set-cookie"), "")
         self.assertIn("HttpOnly", set_cookie)
         self.assertIn("SameSite=Strict", set_cookie)
+
+        # Replaying the same bootstrap token must fail with 401
+        st_replay, _, _ = self._req("GET", boot_path)
+        self.assertEqual(st_replay, 401)
+
+        # Cookie works for authenticated GET /
+        cookie_kv = set_cookie.split(";", 1)[0]
+        st_home, _, _ = self._req("GET", "/", headers={"Cookie": cookie_kv})
+        self.assertEqual(st_home, 200)
 
         # GET /api/launch must be rejected with 405 Method Not Allowed
         st_get_launch, hdrs_get, _ = self._req(
@@ -143,7 +162,7 @@ class TestLanShareSecurity(unittest.TestCase):
         self.assertEqual(st_get_launch, 405)
         self.assertEqual(hdrs_get.get("Allow"), "POST")
 
-        # POST /api/launch succeeds with valid token and binds proxy to 127.0.0.1
+        # POST /api/launch returns ws_token + ws_path and binds websockify strictly to 127.0.0.1
         class _FakeWsProxy:
             def __init__(self, listen_host, listen_port, target_host, target_port, **_kw):
                 self.listen_host = listen_host
@@ -167,7 +186,206 @@ class TestLanShareSecurity(unittest.TestCase):
             self.assertEqual(st_post, 200, raw_post.decode("utf-8", errors="replace"))
             payload = json.loads(raw_post)
             self.assertTrue(payload["ok"])
+            self.assertIn("ws_token", payload)
+            self.assertTrue(payload["ws_path"].startswith("websockify?ws_token="))
+            self.assertNotIn("ws_port", payload)
             self.assertEqual(self.srv.sessions["Linux-ISOs/alpine.iso"].proxy.listen_host, "127.0.0.1")
+
+    def test_websocket_auth_expired_token_ip_restriction_competing_client_and_relay(self):
+        import socket
+        import threading
+        import time
+
+        # Start an echo socket acting as localhost-bound websockify backend
+        backend = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        backend.bind(("127.0.0.1", 0))
+        backend.listen(4)
+        ws_port = backend.getsockname()[1]
+
+        class _LiveDummyProxy:
+            def __init__(self, listen_host, listen_port, target_host, target_port, **_kw):
+                self.listen_host = listen_host
+                self.listen_port = listen_port
+            def alive(self):
+                return True
+            def stop(self):
+                pass
+
+        sess = lan.VmSession(
+            entry_key="Linux-ISOs/alpine.iso",
+            qemu_proc=_DummyProc(),
+            vnc_display=1,
+            proxy=_LiveDummyProxy("127.0.0.1", ws_port, "127.0.0.1", 5901),
+            ws_port=ws_port,
+            ws_token="valid-ws-tok",
+            ws_token_expires_at=time.time() + 120,
+        )
+        self.srv.sessions["Linux-ISOs/alpine.iso"] = sess
+
+        try:
+            # 1. Unauthenticated HTTP session -> 401
+            st_no_auth, _, _ = self._req("GET", "/websockify?ws_token=valid-ws-tok")
+            self.assertEqual(st_no_auth, 401)
+
+            # 2. Authenticated HTTP session with wrong ws_token -> 401
+            st_bad_ws, _, _ = self._req(
+                "GET", "/websockify?ws_token=wrong-ws-tok",
+                headers={"X-YUMI-Token": self.srv.session_token},
+            )
+            self.assertEqual(st_bad_ws, 401)
+
+            # 3. Unauthorized public IP rejected (403)
+            code_ip, _, _ = self.srv.authorize_ws_upgrade(
+                ws_token="valid-ws-tok",
+                auth_token=self.srv.session_token,
+                client_ip="8.8.8.8",
+            )
+            self.assertEqual(code_ip, 403)
+
+            # 4. Expired ws_token rejected (401)
+            sess.ws_token_expires_at = time.time() - 10
+            code_exp, _, _ = self.srv.authorize_ws_upgrade(
+                ws_token="valid-ws-tok",
+                auth_token=self.srv.session_token,
+                client_ip="127.0.0.1",
+            )
+            self.assertEqual(code_exp, 401)
+
+            # 5. Valid ws_token + valid HTTP auth relays through HTTP server and blocks competing client (409)
+            sess.ws_token_expires_at = time.time() + 120
+
+            def _serve_backend():
+                conn, _ = backend.accept()
+                req = conn.recv(4096)
+                if b"Upgrade: websocket" in req:
+                    conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\nPING")
+                time.sleep(0.35)
+                conn.close()
+
+            bt = threading.Thread(target=_serve_backend, daemon=True)
+            bt.start()
+
+            raw_cli = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+            raw_cli.sendall(
+                f"GET /websockify?ws_token=valid-ws-tok HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"X-YUMI-Token: {self.srv.session_token}\r\n\r\n".encode("ascii")
+            )
+            banner = raw_cli.recv(4096)
+            self.assertIn(b"101 Switching Protocols", banner)
+
+            # While active, competing client must receive 409 Conflict (even with a fresh token attempt)
+            sess.ws_token = "competing-tok"
+            st_409, _, _ = self._req(
+                "GET", "/websockify?ws_token=competing-tok",
+                headers={"X-YUMI-Token": self.srv.session_token},
+            )
+            self.assertEqual(st_409, 409)
+            raw_cli.close()
+        finally:
+            backend.close()
+
+    def test_novnc_download_integrity_and_atomic_rollback(self):
+        import hashlib
+        import queue
+        import shutil
+        import zipfile
+
+        base2 = self.root / "novnc_base"
+        existing_novnc = base2 / "lan_share_components" / "novnc"
+        existing_novnc.mkdir(parents=True)
+        (existing_novnc / "vnc.html").write_text("OLD_WORKING", encoding="utf-8")
+
+        good_zip = self.root / "good_novnc.zip"
+        with zipfile.ZipFile(good_zip, "w") as zf:
+            zf.writestr("noVNC-1.5.0/vnc.html", "<html>NEW_OK</html>")
+            zf.writestr("noVNC-1.5.0/app/ui.js", "console.log('ok');")
+        good_sha = hashlib.sha256(good_zip.read_bytes()).hexdigest()
+
+        bad_zip = self.root / "bad_novnc.zip"
+        with zipfile.ZipFile(bad_zip, "w") as zf:
+            zf.writestr("noVNC-1.5.0/vnc.html", "<html>BAD</html>")
+            zf.writestr("noVNC-1.5.0/evil.exe", "MZ")
+
+        # Unexpected .exe rejected and previous installation preserved
+        q = queue.Queue()
+        job_bad = lan.make_fetch_novnc_job(
+            base2,
+            lambda _u, dst, _q, **_kw: shutil.copy2(bad_zip, dst),
+            RuntimeError, KeyboardInterrupt,
+            expected_sha256=None, allow_unverified=True,
+        )
+        job_bad({}, q)
+        self.assertEqual((existing_novnc / "vnc.html").read_text(encoding="utf-8"), "OLD_WORKING")
+
+        # SHA-256 mismatch fails closed
+        job_hash = lan.make_fetch_novnc_job(
+            base2,
+            lambda _u, dst, _q, **_kw: shutil.copy2(good_zip, dst),
+            RuntimeError, KeyboardInterrupt,
+            expected_sha256="0" * 64,
+        )
+        q2 = queue.Queue()
+        job_hash({}, q2)
+        self.assertEqual((existing_novnc / "vnc.html").read_text(encoding="utf-8"), "OLD_WORKING")
+
+        # Matching SHA-256 installs cleanly
+        job_ok = lan.make_fetch_novnc_job(
+            base2,
+            lambda _u, dst, _q, **_kw: shutil.copy2(good_zip, dst),
+            RuntimeError, KeyboardInterrupt,
+            expected_sha256=good_sha,
+        )
+        q3 = queue.Queue()
+        job_ok({}, q3)
+        self.assertEqual((existing_novnc / "vnc.html").read_text(encoding="utf-8"), "<html>NEW_OK</html>")
+
+    def test_tls_https_mode_sets_https_link_and_secure_cookie(self):
+        import shutil
+        import ssl
+        cert_pair = lan.ensure_local_tls_cert(self.root / "certs", ("127.0.0.1", "localhost"))
+        if cert_pair is None:
+            self.skipTest("OpenSSL CLI unavailable in this test environment")
+        cert_p, key_p = cert_pair
+        tls_srv = lan.LanShareServer(
+            drive=self.drive,
+            base_dir=self.base_dir,
+            find_qemu_binary=lambda _d: Path("qemu-system-x86_64.exe"),
+            cpu_ram_autodetect=lambda: (2, 1024),
+            whpx_available=lambda: False,
+            kvm_usable=lambda: False,
+            scan_installed_details=lambda _d: [],
+            yumi_root=lambda d: d / "YUMI",
+            vm_disk_installed=lambda _p: False,
+            extract_casper_kernel=lambda _p, _q: None,
+            qemu_supports_io_uring=lambda _p: False,
+            is_linux=False,
+            log=lambda _m: None,
+            localhost_only=True,
+            use_tls=True,
+            tls_certfile=cert_p,
+            tls_keyfile=key_p,
+        )
+        try:
+            tport = tls_srv.start_http(localhost_only=True)
+            link = tls_srv.lan_link()
+            self.assertTrue(link.startswith("https://"))
+            boot_path = "/" + link.split("/", 3)[3]
+            ctx = ssl._create_unverified_context()
+            conn = http.client.HTTPSConnection("127.0.0.1", tport, timeout=3, context=ctx)
+            conn.request("GET", boot_path)
+            resp = conn.getresponse()
+            resp.read()
+            hdrs = dict(resp.getheaders())
+            conn.close()
+            self.assertEqual(resp.status, 303)
+            sc = next((v for k, v in hdrs.items() if k.lower() == "set-cookie"), "")
+            self.assertIn("Secure", sc)
+            self.assertIn("HttpOnly", sc)
+        finally:
+            tls_srv.stop()
 
     def test_rate_limit_ip_allowlist_and_shutdown_token_invalidation(self):
         # Launch rate limit is 2 in test config -> 3rd attempt must return 429

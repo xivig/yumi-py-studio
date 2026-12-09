@@ -71,8 +71,8 @@ These scripts automatically detect Python 3.9+ (`py -3.9`, `py -3`, or `python`)
 - `distros.json` — Supported distribution catalog
 - `fetch_ventoy.py` — Official Ventoy release fetcher & strict SHA-256 verifier
 - `fetch_qemu.py` — PortableEMU (QEMU for Windows) installer with SHA-256 & zip-slip validation into `PortableEMU/`
-- `scripts/release_audit.py` — Release integrity, license/notice check, schema validator, and `SHA256SUMS.txt` generator
-- `tests/` — Automated unit, safety, security, compatibility matrix, and headless Tk verification suite
+- `scripts/release_audit.py` — Release sanity audit (version consistency, license/notice presence, schema validation, key symbol checks, and `SHA256SUMS.txt` generator; supplements `tests/` behavioral security/safety suites)
+- `tests/` — Automated unit, safety, LAN Share HTTP(S)/WebSocket security, compatibility matrix, and headless Tk verification suite (mocked block devices, loopback servers, and disposable temp images; see `docs/compatibility_matrix.md` for manual hardware boot scope)
 - `YUMI4Windows/` & `YUMI4Linux/` — Platform tools and YUMI Ventoy boot theme assets
 
 ## QEMU Testing Setup
@@ -85,5 +85,5 @@ These scripts automatically detect Python 3.9+ (`py -3.9`, `py -3`, or `python`)
 This repository is an independent modified distribution (**v1.1.17**) forked from official **YUMI Py v1.1.16** (`https://yumiusb.com/yumi_py/`). In accordance with **GNU General Public License v2** (`license.txt` and `YUMI-Copying.txt`):
 
 - **Original Work Credit**: All core YUMI / YUMI exFAT / YUMI Py design and original code remain credited to the YUMI Project (`https://yumiusb.com/yumi_py/`).
-- **Major Modifications in v1.1.17** (see `CHANGELOG.md` for full details): Windows 11-inspired Studio UI (`Dashboard`, collapsible `WORKSPACE` sidebar, anti-aliased rounded components & Light/Dark themes), `yumi/` package modularization, LAN Share token/POST/rate-limit security hardening, strict QEMU & Ventoy SHA-256 archive validation, formal job state machine & operation audit trail, pre-command physical drive fingerprint reconfirmation, and an automated 51-test verification suite.
+- **Major Modifications in v1.1.17** (see `CHANGELOG.md` for full details): Windows 11-inspired Studio UI (`Dashboard`, collapsible `WORKSPACE` sidebar, anti-aliased rounded components & Light/Dark themes), `yumi/` package modularization, LAN Share HTTP(S)/TLS + localhost-only WebSocket relay security & pinned noVNC SHA-256 verification, strict QEMU & Ventoy SHA-256 archive validation, formal job state machine & operation audit trail, pre-clean/pre-command physical drive identity reconfirmation across destructive operations, and a 56-test automated mocked/loopback/temp-image verification suite.
 - **License**: Distributed under the **GNU General Public License v2** (`license.txt`, `YUMI-Copying.txt`). Third-party component licenses and attributions are preserved in `THIRD_PARTY_NOTICES.txt` and `websockify-COPYING.txt`.

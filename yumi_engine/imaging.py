@@ -1827,6 +1827,8 @@ def _run_flash_image_inner(body: dict, q: queue.Queue):
     log("WARNING: EVERYTHING ON THE DESTINATION DISK WILL BE ERASED, INCLUDING ANY OTHER PARTITIONS ON IT.", "warn")
 
     tracker.transition(JobPhase.PREPARING, "Reconfirming disk before clearing partition table")
+    if cancel_event is not None and cancel_event.is_set():
+        return fail("Cancelled before clearing partition table.", rc_val=2)
     if _guard_job_target(body, q, disk_num=disk_num, erase=True) is None:
         return fail("Pre-clean physical disk reconfirmation failed.")
 
@@ -1985,38 +1987,51 @@ def run_clone_drive(body: dict, q: queue.Queue):
 
     if IS_WINDOWS:
         if not is_elevated():
-            log("Administrator privileges are required for raw drive "
-                "access. Restart YUMI as Administrator and try again.", "error")
-            q.put({"type": "done", "rc": 1}); return
+            msg = ("Administrator privileges are required for raw drive "
+                   "access. Restart YUMI as Administrator and try again.")
+            log(msg, "error")
+            return _finish_clone(1, msg)
 
         src_phys = f"\\\\.\\PhysicalDrive{src_device}" if str(src_device).isdigit() else src_device
         dst_phys = f"\\\\.\\PhysicalDrive{dst_device}" if str(dst_device).isdigit() else dst_device
         log(f"Cloning {src_phys} to {dst_phys} ...")
         log("WARNING: EVERYTHING ON THE DESTINATION DISK WILL BE ERASED, INCLUDING ANY OTHER PARTITIONS ON IT.", "warn")
 
-        # Some drives end up flagged read-only at the disk level (previous
-        # tool, card-reader driver, Group Policy, etc.) - clearing it is a
-        # no-op if it wasn't set, but is required if it was, or every write
-        # below fails with "Access is denied" no matter what else is done.
+        # Reconfirm physical destination identity & serial BEFORE any partition clean.
+        tracker.transition(JobPhase.PREPARING, "Reconfirming destination physical identity before clean")
+        if cancel_event is not None and cancel_event.is_set():
+            return _finish_clone(2, "Cancelled before clean")
+        expected_serial = body.get("expectedSerial", "")
+        if str(dst_device).isdigit():
+            _ok_pre, _why_pre, _ = _check_target(
+                body.get("dstFingerprint"), disk_num=dst_device, erase=True
+            )
+            if not _ok_pre:
+                log(_why_pre, "error")
+                return _finish_clone(1, _why_pre)
+            if expected_serial:
+                id_pre = _windows_disk_identity_by_index(int(dst_device))
+                if id_pre is None:
+                    msg = f"Could not re-verify Disk {dst_device} before cleaning. Refusing to proceed."
+                    log(msg, "error")
+                    return _finish_clone(1, msg)
+                if id_pre.get("serial") and id_pre["serial"] != expected_serial:
+                    msg = (f"Disk {dst_device}'s serial number no longer matches "
+                           f"the destination drive you confirmed - numbering shifted.")
+                    log(msg, "error")
+                    return _finish_clone(1, msg)
+
+        tracker.mark_irreversible()
         if str(dst_device).isdigit():
             _diskpart_clear_readonly(dst_device, q)
-            # Remove the destination's whole partition table first, like Write
-            # image: every partition (hidden ones too) and the GPT backup header
-            # at the end, so nothing survives past a smaller source's copy and no
-            # mounted volume can block the write.
             log(f"Clearing the partition table on Disk {dst_device} ...")
             if _diskpart_clean_disk(dst_device, q) != 0:
-                log(f"Could not clear Disk {dst_device} with diskpart. Close Explorer "
-                    "windows or programs using that drive, then try again. Nothing was "
-                    "copied.", "error")
-                q.put({"type": "done", "rc": 1}); return
+                msg = (f"Could not clear Disk {dst_device} with diskpart. Close Explorer "
+                       "windows or programs using that drive, then try again. Nothing was copied.")
+                log(msg, "error")
+                return _finish_clone(1, msg)
             time.sleep(1.5)
 
-        # Same raw-write access problem as restore - fixed disks and
-        # removable USB drives need different fixes (see
-        # _prepare_disk_for_raw_write). After the clean there are no volumes,
-        # so no letters are passed: letters from the drive scan could belong
-        # to another drive by now.
         dst_removable = bool(body.get("dstRemovable", True))
         token = _prepare_disk_for_raw_write(dst_device, [], dst_removable, q)
 
@@ -2026,27 +2041,26 @@ def run_clone_drive(body: dict, q: queue.Queue):
             if not _ok:
                 _release_disk_after_raw_write(token, q)
                 log(_why, "error")
-                q.put({"type": "done", "rc": 1}); return
+                return _finish_clone(1, _why)
 
-        # Last-second re-check, mirroring restore's/prepare's pattern.
-        expected_serial = body.get("expectedSerial", "")
+        # Last-second serial re-check right before streaming raw blocks.
         if expected_serial and str(dst_device).isdigit():
             identity = _windows_disk_identity_by_index(int(dst_device))
             if identity is None:
                 _release_disk_after_raw_write(token, q)
-                log(f"Could not re-verify Disk {dst_device} right before "
-                    f"writing. Refusing to proceed for safety.", "error")
-                q.put({"type": "done", "rc": 1}); return
+                msg = (f"Could not re-verify Disk {dst_device} right before "
+                       f"writing. Refusing to proceed for safety.")
+                log(msg, "error")
+                return _finish_clone(1, msg)
             if identity["serial"] and identity["serial"] != expected_serial:
                 _release_disk_after_raw_write(token, q)
-                log(f"Disk {dst_device}'s serial number no longer matches "
-                    f"the destination drive you confirmed - the disk "
-                    f"numbering has shifted. Refresh the drive list and "
-                    f"try again.", "error")
-                q.put({"type": "done", "rc": 1}); return
+                msg = (f"Disk {dst_device}'s serial number no longer matches "
+                       f"the destination drive you confirmed - the disk "
+                       f"numbering has shifted. Refresh the drive list and try again.")
+                log(msg, "error")
+                return _finish_clone(1, msg)
 
         try:
-            tracker.mark_irreversible()
             tracker.transition(JobPhase.EXECUTING, f"Cloning {src_phys} -> {dst_phys}")
             rc, copied, src_hash = _raw_block_copy(
                 src_phys, dst_phys, q, cap_bytes=cap_bytes,
@@ -2088,10 +2102,11 @@ def run_clone_drive(body: dict, q: queue.Queue):
 
     # Linux
     if not shutil.which("dd"):
-        log("dd not found on this system (normally part of coreutils, "
-            "installed on virtually every Linux distro by default) - "
-            "cannot clone.", "error")
-        q.put({"type": "done", "rc": 1}); return
+        msg = ("dd not found on this system (normally part of coreutils, "
+               "installed on virtually every Linux distro by default) - "
+               "cannot clone.")
+        log(msg, "error")
+        return _finish_clone(1, msg)
     qsrc = json.dumps(src_device)
     qdst = json.dumps(dst_device)
     BLOCK = 4 * 1024 * 1024

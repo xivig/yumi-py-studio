@@ -1837,17 +1837,17 @@ def run_prepare(body: dict, q: queue.Queue):
 
     if IS_WINDOWS:
         if not is_elevated():
-            log("Administrator privileges are required for YUMI bootloader install/update.", "error")
+            msg = "Administrator privileges are required for YUMI bootloader install/update."
+            log(msg, "error")
             log("Restart as Administrator: right-click yumi_py.exe → Run as administrator.", "warn")
-            q.put({"type": "done", "rc": 1})
-            return
+            return _finish_prep(1, err_msg=msg)
 
         TOOLS      = BASE_DIR / "YUMI4Windows" / "tools"
         ventoy_zip = _find_windows_ventoy_zip(TOOLS)
         if not ventoy_zip:
-            log(f"No ventoy-*-windows.zip found in {TOOLS}.", "error")
-            q.put({"type": "done", "rc": 1})
-            return
+            msg = f"No ventoy-*-windows.zip found in {TOOLS}."
+            log(msg, "error")
+            return _finish_prep(1, err_msg=msg)
 
         tmp_dir = Path(tempfile.mkdtemp(prefix="yumi-ventoy-"))
         try:
@@ -1857,9 +1857,9 @@ def run_prepare(body: dict, q: queue.Queue):
 
             v2d = _find_ventoy2disk(tmp_dir)
             if not v2d:
-                log("Ventoy2Disk.exe not found in zip.", "error")
-                q.put({"type": "done", "rc": 1})
-                return
+                msg = "Ventoy2Disk.exe not found in zip."
+                log(msg, "error")
+                return _finish_prep(1, err_msg=msg)
 
             pre_org_root_name = None  # set below for the lettered-drive case
             if phys_drive is not None:
@@ -1947,10 +1947,10 @@ def run_prepare(body: dict, q: queue.Queue):
             if requested_mode == "update" and flag != "/U":
                 # Defence in depth: whatever happened above, an update request
                 # must never reach Ventoy as a destructive install.
-                log("Internal safety check: refusing to run a fresh install (/I) for an "
-                    "update request. Nothing was changed.", "error")
-                q.put({"type": "done", "rc": 1})
-                return
+                msg = ("Internal safety check: refusing to run a fresh install (/I) for an "
+                       "update request. Nothing was changed.")
+                log(msg, "error")
+                return _finish_prep(1, err_msg=msg)
             log(_plan_line(live_fp, requested_mode, mode, probe_state,
                            drive_letter or f"Disk {phys_drive}"))
             if phys_drive is not None:
