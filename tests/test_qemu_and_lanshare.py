@@ -38,17 +38,29 @@ class TestQemuBootHelpers(unittest.TestCase):
 
     def test_resolve_accel_falls_back_cleanly(self):
         fake_bin = self.root / "qemu-system-x86_64.exe"
-        with mock.patch("yumi_engine.testboot._probe_windows_whpx_accel", return_value=None), \
-             mock.patch("yumi_engine.testboot._kvm_usable", return_value=False):
+        with mock.patch("yumi_engine.testboot.IS_WINDOWS", True), \
+             mock.patch("yumi_engine.testboot._whpx_available", return_value=True), \
+             mock.patch("yumi_engine.testboot._probe_windows_whpx_accel", return_value=None):
             flags, hw_active = testboot._resolve_accel(fake_bin, "auto")
         self.assertEqual(flags, ["--accel", "tcg,thread=multi"])
         self.assertFalse(hw_active)
 
-        with mock.patch("yumi_engine.testboot._probe_windows_whpx_accel", return_value=["--accel", "whpx,kernel-irqchip=off"]), \
-             mock.patch("yumi_engine.testboot._kvm_usable", return_value=False):
+        with mock.patch("yumi_engine.testboot.IS_WINDOWS", True), \
+             mock.patch("yumi_engine.testboot._probe_windows_whpx_accel", return_value=["--accel", "whpx,kernel-irqchip=off"]):
             flags_whpx, hw_whpx = testboot._resolve_accel(fake_bin, "force hardware")
         self.assertEqual(flags_whpx, ["--accel", "whpx,kernel-irqchip=off"])
         self.assertTrue(hw_whpx)
+
+        with mock.patch("yumi_engine.testboot.IS_WINDOWS", False), \
+             mock.patch("yumi_engine.testboot._kvm_usable", return_value=False):
+            flags_lin, hw_lin = testboot._resolve_accel(fake_bin, "auto")
+        self.assertEqual(flags_lin, ["--accel", "tcg,thread=multi"])
+        self.assertFalse(hw_lin)
+
+        with mock.patch("yumi_engine.testboot.IS_WINDOWS", False):
+            flags_kvm, hw_kvm = testboot._resolve_accel(fake_bin, "force hardware")
+        self.assertEqual(flags_kvm, ["--accel", "kvm"])
+        self.assertTrue(hw_kvm)
 
     def test_is_accel_init_error_detection(self):
         self.assertTrue(testboot._is_accel_init_error(["failed to initialize WHPX: Access is denied"]))

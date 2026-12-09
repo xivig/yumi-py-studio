@@ -104,21 +104,26 @@ class TestPartitioningAndFormattingPlans(unittest.TestCase):
 
     def test_run_prepare_mocked_never_touches_disk(self):
         q = queue.Queue()
-        with mock.patch("yumi_engine.jobs.drive_root", return_value=Path(tempfile.gettempdir())), \
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch("yumi_engine.jobs.drive_root", return_value=Path(td)), \
              mock.patch("yumi_engine.jobs.verify_fingerprint", return_value=(True, "", {})), \
              mock.patch("yumi_engine.jobs.check_volume", return_value=""), \
              mock.patch("yumi_engine.jobs.resolve_prepare_mode_ex", return_value=("update", True)), \
+             mock.patch("yumi_engine.jobs._device_is_boot_backing", return_value=False), \
              mock.patch("yumi_engine.jobs.sync_installed_txt", return_value=0), \
-             mock.patch("yumi_engine.jobs._guard_job_target", return_value=True):
-            # Missing Ventoy binary should fail cleanly without invoking disk writers
-            with mock.patch("yumi_engine.jobs._find_ventoy2disk", return_value=None):
-                jobs.run_prepare({"drive": "X:\\", "mode": "update", "fs": "exfat"}, q)
+             mock.patch("yumi_engine.jobs._guard_job_target", return_value={"size": 16 * 1024**3}), \
+             mock.patch("yumi_engine.jobs.is_elevated", return_value=True), \
+             mock.patch("yumi_engine.jobs._find_windows_ventoy_zip", return_value=None), \
+             mock.patch("yumi_engine.jobs.YUMI2DISK", Path(td) / "missing_Ventoy2Disk.sh"), \
+             mock.patch("yumi_engine.jobs._find_ventoy2disk", return_value=None):
+            jobs.run_prepare({"drive": "X:\\", "device": "/dev/sdz", "mode": "update", "fs": "exfat"}, q)
 
         msgs = []
         while not q.empty():
             msgs.append(q.get_nowait())
         done = [m for m in msgs if m.get("type") == "done"]
         self.assertTrue(done)
+        self.assertEqual(done[-1].get("rc"), 1)
 
 
 if __name__ == "__main__":

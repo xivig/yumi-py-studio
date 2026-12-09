@@ -2245,10 +2245,10 @@ def run_prepare(body: dict, q: queue.Queue):
 
     # Linux path
     if not YUMI2DISK.exists():
-        log(f"Ventoy2Disk.sh not found in {VENTOY_DIR} - put an extracted official "
-            f"ventoy-<version>-linux.tar.gz folder in YUMI4Linux/.", "error")
-        q.put({"type": "done", "rc": 1})
-        return
+        msg = (f"Ventoy2Disk.sh not found in {VENTOY_DIR} - put an extracted official "
+               f"ventoy-<version>-linux.tar.gz folder in YUMI4Linux/.")
+        log(msg, "error")
+        return _finish_prep(1, err_msg=msg)
 
     flag    = "-u" if mode == "update" else "-I"
     qdev    = json.dumps(device)

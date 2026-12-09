@@ -7,6 +7,7 @@ from yumi_engine.drives import (
     ALLOW_ERASE_MARKERS,
     DRIVE_LOCK_MARKERS,
     LOCK_MARKER_NAME,
+    _has_drive_lock_marker,
     check_volume,
     detect_drive_systems,
     drive_prepared,
@@ -44,7 +45,7 @@ def is_protected_drive(drive_info: dict) -> bool:
     root = drive_root(p)
     if not root:
         return False
-    return any((root / marker).exists() for marker in DRIVE_LOCK_MARKERS)
+    return _has_drive_lock_marker(str(root))
 
 
 __all__ = [
