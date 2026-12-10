@@ -474,7 +474,7 @@ class TestPartitioningAndFormattingPlans(unittest.TestCase):
                  mock.patch("yumi_engine.imaging._guard_job_target", return_value={"size_bytes": 58 * 1024**3}), \
                  mock.patch("yumi_engine.imaging._windows_partition_layout", return_value=rufus_parts), \
                  mock.patch("yumi_engine.imaging._inspect_source_partitions", return_value=part_info), \
-                 mock.patch("yumi_engine.imaging._copy_raw_partition_slice", return_value=True) as mock_aux, \
+                 mock.patch("yumi_engine.imaging._create_windows_two_partition_fast_clone_layout", return_value=(2, 1)) as mock_two_part, \
                  mock.patch("yumi_engine.imaging._check_target", return_value=(True, "", {})), \
                  mock.patch("yumi_engine.imaging._windows_disk_identity_by_index", return_value={"serial": "SER6", "size_gb": 57.8}), \
                  mock.patch("yumi_engine.imaging._diskpart_clear_readonly", return_value=0), \
@@ -493,13 +493,45 @@ class TestPartitioningAndFormattingPlans(unittest.TestCase):
                 }, q)
 
             mock_raw.assert_not_called()
-            mock_aux.assert_called_once()
+            mock_two_part.assert_called_once()
             self.assertEqual((dst_dir / "boot.dat").read_bytes(), (src_dir / "boot.dat").read_bytes())
 
             # Multi-OS (>512 MB second partition) must still safely require sector-by-sector clone
             with mock.patch("yumi_engine.imaging.IS_WINDOWS", True):
                 big_multi = imaging._inspect_source_partitions("7", [(1048576, 4 * 1024**3), (5 * 1024**3, 8 * 1024**3)])
             self.assertTrue(big_multi["unsupported_multi"])
+
+    def test_gpt_and_mbr_binary_layout_builders_are_valid(self):
+        import struct
+        import zlib
+        total_sectors = (64 * 1024 * 1024) // 512
+        gpt = imaging._build_gpt_layout_blobs(
+            total_sectors,
+            [(2048, 2048 + 260 * 2048 - 1, "efi", "EFI system partition"),
+             (2048 + 260 * 2048, total_sectors - 4096, "data", "Basic data partition")],
+        )
+        self.assertEqual(len(gpt["pmbr"]), 512)
+        self.assertEqual(gpt["pmbr"][510:512], b"\x55\xAA")
+        self.assertEqual(gpt["pmbr"][450], 0xEE)
+        ph = gpt["primary_hdr"]
+        self.assertEqual(ph[:8], b"EFI PART")
+        expected_ecrc = zlib.crc32(gpt["entries"]) & 0xFFFFFFFF
+        self.assertEqual(struct.unpack_from("<I", ph, 88)[0], expected_ecrc)
+        zeroed = ph[:16] + b"\x00\x00\x00\x00" + ph[20:92]
+        self.assertEqual(struct.unpack_from("<I", ph, 16)[0], zlib.crc32(zeroed) & 0xFFFFFFFF)
+        bh = gpt["backup_hdr"]
+        self.assertEqual(bh[:8], b"EFI PART")
+        self.assertEqual(struct.unpack_from("<Q", bh, 24)[0], total_sectors - 1)
+
+        mbr = imaging._build_mbr_layout_blob(
+            total_sectors,
+            [(2048, 100000, 0x07, True), (102048, 2048, 0xEF, False)],
+        )
+        self.assertEqual(len(mbr), 512)
+        self.assertEqual(mbr[510:512], b"\x55\xAA")
+        self.assertEqual(mbr[446], 0x80)
+        self.assertEqual(mbr[450], 0x07)
+        self.assertEqual(mbr[466], 0xEF)
 
 
 if __name__ == "__main__":
