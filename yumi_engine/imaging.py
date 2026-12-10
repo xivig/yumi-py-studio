@@ -2495,6 +2495,8 @@ def _copy_raw_partition_slice(src_path: str, src_offset: int, dst_path: str,
 
 _GPT_EFI_TYPE_GUID = uuid.UUID("C12A7328-F81F-11D2-BA4B-00A0C93EC93B")
 _GPT_BASIC_DATA_GUID = uuid.UUID("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7")
+_IOCTL_DISK_CREATE_DISK = 0x0007C058
+_IOCTL_DISK_SET_DRIVE_LAYOUT_EX = 0x00070054
 
 
 def _build_gpt_layout_blobs(
@@ -2580,6 +2582,51 @@ def _build_mbr_layout_blob(
         )
     mbr[510:512] = b"\x55\xAA"
     return bytes(mbr)
+
+
+def _build_win32_create_disk_and_layout_ex(
+    total_sectors: int,
+    use_gpt: bool,
+    part_specs: list,
+) -> Tuple[bytes, bytes]:
+    """Build Win32 IOCTL_DISK_CREATE_DISK and IOCTL_DISK_SET_DRIVE_LAYOUT_EX payloads.
+
+    For *use_gpt*=True: *part_specs* items are (first_lba, last_lba_inclusive, kind, label).
+    For *use_gpt*=False: *part_specs* items are (first_lba, num_sectors, mbr_type, active).
+    """
+    disk_guid = uuid.uuid4()
+    if use_gpt:
+        create_buf = struct.pack("<I16sI", 1, disk_guid.bytes_le, 128)
+        first_usable = 34 * 512
+        usable_len = max(0, (total_sectors - 67) * 512)
+        hdr = struct.pack("<II16sqqII", 1, len(part_specs), disk_guid.bytes_le, first_usable, usable_len, 128, 0)
+        parts_buf = bytearray()
+        for pno, (f_lba, l_lba, kind, label) in enumerate(part_specs, start=1):
+            t_guid = _GPT_EFI_TYPE_GUID if kind == "efi" else _GPT_BASIC_DATA_GUID
+            u_guid = uuid.uuid4()
+            u_name = (label or ("EFI system partition" if kind == "efi" else "Basic data partition"))
+            name_bytes = u_name.encode("utf-16-le")[:72].ljust(72, b"\x00")
+            start_b = int(f_lba) * 512
+            len_b = (int(l_lba) - int(f_lba) + 1) * 512
+            parts_buf += struct.pack(
+                "<IIqqIBBH16s16sQ72s",
+                1, 0, start_b, len_b, pno, 1, 0, 0,
+                t_guid.bytes_le, u_guid.bytes_le, 0, name_bytes,
+            )
+        return create_buf, hdr + bytes(parts_buf)
+
+    sig = int.from_bytes(secrets.token_bytes(4), "little") or 0x59554D49
+    create_buf = struct.pack("<II", 0, sig) + b"\x00" * 16
+    hdr = struct.pack("<III", 0, len(part_specs), sig) + b"\x00" * 36
+    parts_buf = bytearray()
+    for pno, (f_lba, n_sec, ptype, active) in enumerate(part_specs, start=1):
+        start_b = int(f_lba) * 512
+        len_b = int(n_sec) * 512
+        u_guid = uuid.uuid4()
+        mbr_union = struct.pack("<BBBBI16s", ptype & 0xFF, 1 if active else 0, 1, 1, int(f_lba), u_guid.bytes_le)
+        mbr_union = mbr_union.ljust(112, b"\x00")
+        parts_buf += struct.pack("<IIqqIBBH", 0, 0, start_b, len_b, pno, 1, 0, 0) + mbr_union
+    return create_buf, hdr + bytes(parts_buf)
 
 
 def _create_windows_two_partition_fast_clone_layout(
@@ -2674,17 +2721,7 @@ def _create_windows_two_partition_fast_clone_layout(
                     [(main_lba0, main_lba1, "data", "Basic data partition"),
                      (aux_lba0, aux_lba1, "efi", "EFI system partition")]
                 )
-                gpt = _build_gpt_layout_blobs(total_sectors, specs)
-                hd.seek(gpt["backup_entries_offset"])
-                hd.write(gpt["entries"])
-                hd.seek(gpt["backup_hdr_offset"])
-                hd.write(gpt["backup_hdr"])
-                hd.seek(2 * 512)
-                hd.write(gpt["entries"])
-                hd.seek(512)
-                hd.write(gpt["primary_hdr"])
-                hd.seek(0)
-                hd.write(gpt["pmbr"])
+                specs_ioctl = specs
             else:
                 aux_type = 0xEF if aux_kind == "efi" else 0x0C
                 main_type = 0x0C if prep_fs == "FAT32" else 0x07
@@ -2695,9 +2732,34 @@ def _create_windows_two_partition_fast_clone_layout(
                     [(main_lba0, main_lba1 - main_lba0 + 1, main_type, True),
                      (aux_lba0, aux_lba1 - aux_lba0 + 1, aux_type, False)]
                 )
-                mbr = _build_mbr_layout_blob(total_sectors, specs_mbr)
-                hd.seek(0)
-                hd.write(mbr)
+                specs_ioctl = specs_mbr
+
+            ioctl_ok = False
+            try:
+                c_buf, l_buf = _build_win32_create_disk_and_layout_ex(total_sectors, use_gpt, specs_ioctl)
+                hd.ioctl_buffered(_IOCTL_DISK_CREATE_DISK, c_buf, 0)
+                hd.ioctl_buffered(_IOCTL_DISK_SET_DRIVE_LAYOUT_EX, l_buf, 0)
+                ioctl_ok = True
+            except Exception as io_exc:
+                log(f"Kernel layout IOCTL note ({io_exc}); writing GPT/MBR directly ...", "log")
+
+            if not ioctl_ok:
+                if use_gpt:
+                    gpt = _build_gpt_layout_blobs(total_sectors, specs)
+                    hd.seek(gpt["backup_entries_offset"])
+                    hd.write(gpt["entries"])
+                    hd.seek(gpt["backup_hdr_offset"])
+                    hd.write(gpt["backup_hdr"])
+                    hd.seek(2 * 512)
+                    hd.write(gpt["entries"])
+                    hd.seek(512)
+                    hd.write(gpt["primary_hdr"])
+                    hd.seek(0)
+                    hd.write(gpt["pmbr"])
+                else:
+                    mbr = _build_mbr_layout_blob(total_sectors, specs_mbr)
+                    hd.seek(0)
+                    hd.write(mbr)
 
             hd.flush()
             hd.ioctl(_IOCTL_DISK_UPDATE_PROPERTIES)
@@ -2707,24 +2769,51 @@ def _create_windows_two_partition_fast_clone_layout(
     finally:
         _release_disk_after_raw_write(token, q)
 
-    _wait_for_disk_volume(dst_device)
+    # Rescan Windows storage cache so PnP & VDS register the new partitions immediately.
+    try:
+        _run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+             f"Update-Disk -Number {int(dst_device)} -ErrorAction SilentlyContinue; "
+             f"Update-HostStorageCache -ErrorAction SilentlyContinue"],
+            capture_output=True, text=True, timeout=15,
+        )
+    except Exception:
+        ignored()
+    _wait_for_disk_volume(dst_device, timeout=10.0)
     time.sleep(0.8)
     return aux_part_num, main_part_num
 
 
 def _win_ps_format_partition(disk_num, part_num: int, fs: str, label: str, q: queue.Queue) -> bool:
-    """PowerShell fallback to format an existing partition and ensure a drive letter."""
+    """PowerShell / format.com fallback to format an existing partition and ensure a drive letter."""
     safe_fs = "FAT32" if fs.upper() == "FAT32" else ("NTFS" if fs.upper() == "NTFS" else "exFAT")
     safe_lbl = _safe_volume_label(label, fs).replace("'", "")
     cmd = (
+        f"Update-Disk -Number {int(disk_num)} -ErrorAction SilentlyContinue; "
+        f"Update-HostStorageCache -ErrorAction SilentlyContinue; "
         f"$p = Get-Partition -DiskNumber {int(disk_num)} -PartitionNumber {int(part_num)} -ErrorAction Stop; "
-        f"if (-not $p.DriveLetter) {{ $p | Add-PartitionAccessPath -AssignDriveLetter -ErrorAction SilentlyContinue }}; "
-        f"Get-Partition -DiskNumber {int(disk_num)} -PartitionNumber {int(part_num)} | "
-        f"Format-Volume -FileSystem {safe_fs} -NewFileSystemLabel '{safe_lbl}' -Confirm:$false -ErrorAction Stop"
+        f"if (-not $p.DriveLetter) {{ "
+        f"  $p | Add-PartitionAccessPath -AssignDriveLetter -ErrorAction SilentlyContinue; "
+        f"  Start-Sleep -Milliseconds 600; "
+        f"  $p = Get-Partition -DiskNumber {int(disk_num)} -PartitionNumber {int(part_num)} -ErrorAction Stop "
+        f"}}; "
+        f"try {{ "
+        f"  $p | Format-Volume -FileSystem {safe_fs} -NewFileSystemLabel '{safe_lbl}' -Confirm:$false -ErrorAction Stop | Out-Null; "
+        f"  Write-Output 'PS_FORMAT_OK' "
+        f"}} catch {{ "
+        f"  if ($p.DriveLetter) {{ "
+        f"    $dl = \"$($p.DriveLetter):\"; "
+        f"    & cmd /c format $dl /FS:{safe_fs} /Q /V:\"{safe_lbl}\" /Y; "
+        f"    if ($LASTEXITCODE -eq 0) {{ Write-Output 'CMD_FORMAT_OK'; exit 0 }} "
+        f"  }}; "
+        f"  throw "
+        f"}}"
     )
     try:
         r = _run(["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd],
                  capture_output=True, text=True, timeout=45)
+        if r.stdout and r.stdout.strip():
+            q.put({"type": "log", "text": r.stdout.strip()})
         if r.returncode == 0:
             return True
         if r.stderr and r.stderr.strip():
@@ -2986,7 +3075,7 @@ def _try_fast_ventoy_clone(body: dict, q: queue.Queue, tracker: JobTracker,
         dst_ch = re.sub(r"[^A-Za-z]", "", str(dst_letters[0]))[:1].upper() if dst_letters else ""
         assign_line = f"assign letter={dst_ch}" if dst_ch else "assign"
         dp_fs = "fat32" if prep_fs == "FAT32" else prep_fs.lower()
-        format_lines = [
+        format_lines = (["rescan"] if aux_fat is not None else []) + [
             f"sel disk {dst_device}",
             f"sel partition {main_part_num}",
             f'format fs={dp_fs} quick label="{prep_label}"',

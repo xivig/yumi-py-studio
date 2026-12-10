@@ -504,7 +504,7 @@ class TestPartitioningAndFormattingPlans(unittest.TestCase):
     def test_gpt_and_mbr_binary_layout_builders_are_valid(self):
         import struct
         import zlib
-        total_sectors = (64 * 1024 * 1024) // 512
+        total_sectors = (512 * 1024 * 1024) // 512
         gpt = imaging._build_gpt_layout_blobs(
             total_sectors,
             [(2048, 2048 + 260 * 2048 - 1, "efi", "EFI system partition"),
@@ -532,6 +532,24 @@ class TestPartitioningAndFormattingPlans(unittest.TestCase):
         self.assertEqual(mbr[446], 0x80)
         self.assertEqual(mbr[450], 0x07)
         self.assertEqual(mbr[466], 0xEF)
+
+        # Verify Win32 IOCTL_DISK_CREATE_DISK & IOCTL_DISK_SET_DRIVE_LAYOUT_EX struct sizes (48 + 2*144 = 336)
+        cbuf_gpt, lbuf_gpt = imaging._build_win32_create_disk_and_layout_ex(
+            total_sectors, True,
+            [(2048, 2048 + 260 * 2048 - 1, "efi", "EFI system partition"),
+             (2048 + 260 * 2048, total_sectors - 4096, "data", "Basic data partition")],
+        )
+        self.assertEqual(len(cbuf_gpt), 24)
+        self.assertEqual(len(lbuf_gpt), 48 + 2 * 144)
+        parsed_gpt = imaging.drives._parse_drive_layout_ex(lbuf_gpt) if hasattr(imaging, "drives") else __import__("yumi_engine.drives", fromlist=["_parse_drive_layout_ex"])._parse_drive_layout_ex(lbuf_gpt)
+        self.assertEqual(parsed_gpt["style"], 1)
+        self.assertEqual(len(parsed_gpt["partitions"]), 2)
+        cbuf_mbr, lbuf_mbr = imaging._build_win32_create_disk_and_layout_ex(
+            total_sectors, False,
+            [(2048, 100000, 0x07, True), (102048, 2048, 0xEF, False)],
+        )
+        self.assertEqual(len(cbuf_mbr), 24)
+        self.assertEqual(len(lbuf_mbr), 48 + 2 * 144)
 
 
 if __name__ == "__main__":
