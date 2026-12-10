@@ -195,7 +195,8 @@ class ToolsTabMixin:
         tile_grid.columnconfigure(0, weight=1, uniform="hubtile")
         tile_grid.columnconfigure(1, weight=1, uniform="hubtile")
 
-        def make_tile(r: int, c: int, title: str, sub: str, badge: str, tone: str, cmd):
+        def make_tile(r: int, c: int, title: str, sub: str, badge: str, tone: str, cmd,
+                      btn_text: Optional[str] = None):
             tf_outer = RoundedCard(tile_grid, bg=C["panel2"], border=C["border"],
                                    outer_bg=C["panel"], radius=scaled(9), pad=4, cursor="hand2")
             tf_outer.grid(row=r, column=c, sticky="nsew", padx=4, pady=4)
@@ -210,13 +211,14 @@ class ToolsTabMixin:
                      font=UF(7, "bold"), padx=5, pady=1).pack(side="right")
             tk.Label(tf_in, text=sub, bg=C["panel2"], fg=C["muted"], font=UF(8),
                      wraplength=240, justify="left", anchor="w").pack(fill="x", pady=(3, 6))
-            btn = styled_button(tf_in, title.split()[0] + "…", cmd,
+            btn_lbl = btn_text if btn_text is not None else (title.split()[0] + "…")
+            btn = styled_button(tf_in, btn_lbl, cmd,
                                 accent=(tone == "success"), danger=(tone == "danger"), small=True)
             btn.pack(anchor="w")
             self._lockable(btn)
 
-        make_tile(0, 0, "Back up drive", "Save full raw .img copy with SHA-256 verify",
-                  "SAFE", "success", self.on_backup_click)
+        make_tile(0, 0, "Backup drive", "Save full raw .img copy with SHA-256 verify",
+                  "SAFE", "success", self.on_backup_click, btn_text="Backup")
         make_tile(0, 1, "Restore / Write", "Restore saved backup or flash .iso/.img to USB",
                   "ERASES DISK", "danger", self.on_write_image_click)
         make_tile(1, 0, "Clone drive", "Duplicate selected drive directly onto second disk",
