@@ -2285,8 +2285,10 @@ def _run_restore_zip_backup(body: dict, q: queue.Queue):
         if prep_res["rc"] != 0:
             return _finish_zip(prep_res["rc"], "Ventoy bootloader prepare failed")
         cand = str(prep_res.get("device") or "")
-        if IS_WINDOWS and cand and len(cand.rstrip(":\\")) == 1:
-            cand = f"{cand.rstrip(':\\')}:\\"
+        if IS_WINDOWS and cand:
+            clean_c = cand.rstrip(":\\")
+            if len(clean_c) == 1:
+                cand = clean_c + ":\\"
         for _ in range(10):
             probe = cand or ((_win_disk_drive_letter(device) + "\\") if IS_WINDOWS else str(device))
             if probe:
