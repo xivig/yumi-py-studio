@@ -1090,24 +1090,19 @@ def _show_license_dialog() -> bool:
             win.transient(root)
             win.grab_set()
 
-        link = tk.Button(
-            body, text="View full license (YUMI-Copying.txt)",
-            bg=C["bg"], fg=C["accent"], activeforeground=C["accent2"],
-            relief="flat", bd=0, highlightthickness=0, cursor="hand2",
-            font=UF(9, "underline"),
-            command=_show_license_text,
+        link = styled_button(
+            body, "View full license (YUMI-Copying.txt)", _show_license_text,
+            ghost=True, small=True,
         )
         link.pack(anchor="w", pady=(10, 0))
 
     notices_path = BASE_DIR / "THIRD_PARTY_NOTICES.txt"
     if license_path.exists() and notices_path.exists():
-        tk.Button(
-            body, text="Third-party notices (THIRD_PARTY_NOTICES.txt)",
-            bg=C["bg"], fg=C["accent"], activeforeground=C["accent2"],
-            relief="flat", bd=0, highlightthickness=0, cursor="hand2",
-            font=UF(9, "underline"),
-            command=lambda: _show_license_text(notices_path, "THIRD_PARTY_NOTICES.txt"),
-        ).pack(anchor="w", pady=(4, 0))
+        styled_button(
+            body, "Third-party notices (THIRD_PARTY_NOTICES.txt)",
+            lambda: _show_license_text(notices_path, "THIRD_PARTY_NOTICES.txt"),
+            ghost=True, small=True,
+        ).pack(anchor="w", pady=(6, 0))
 
     btn_row = tk.Frame(body, bg=C["bg"])
     btn_row.pack(fill="x", side="bottom", pady=(20, 0))

@@ -254,6 +254,50 @@ class TestRefactoredArchitectureAndHeadlessTkSmoke(unittest.TestCase):
             self.assertEqual(res_info, "ok")
             app.destroy()
 
+    def test_all_ui_buttons_are_rounded_studio_pills(self):
+        try:
+            import tkinter as tk
+            probe = tk.Tk()
+            probe.withdraw()
+            probe.destroy()
+        except Exception as exc:
+            self.skipTest(f"Tk display unavailable in this environment: {exc}")
+
+        from yumi.ui import widgets
+        if not widgets._PIL_AVAILABLE:
+            self.skipTest("PIL PhotoImage not available in test interpreter")
+
+        with mock.patch.dict(os.environ, {"YUMI_TEST_NO_WIZARD": "1"}), \
+             mock.patch("yumi.ui.main_window.list_drives", return_value=[]):
+            app = yumi.ui.main_window.YumiApp()
+            app.withdraw()
+            app.update_idletasks()
+
+            def _walk(w):
+                yield w
+                for child in w.winfo_children():
+                    yield from _walk(child)
+
+            raw_buttons = [
+                w for w in _walk(app)
+                if isinstance(w, tk.Button) and not hasattr(w, "_pill_imgs")
+            ]
+            self.assertEqual(
+                raw_buttons, [],
+                f"Found unrounded raw tk.Button widgets: {[w.cget('text') for w in raw_buttons]}",
+            )
+
+            # Verify dynamic text & disabled state resize pill images smoothly
+            btn = widgets.styled_button(app, "Go", ghost=True, small=True)
+            w_short = btn._init_pill_sz[0]
+            btn.configure(text="Download PendriveLinux OS Very Long Label", state="disabled")
+            self.assertGreater(btn._init_pill_sz[0], w_short)
+            self.assertEqual(str(btn.cget("cursor")), "arrow")
+            self.assertEqual(len(btn._pill_imgs), 3)
+            btn.configure(text="Back", state="normal")
+            self.assertEqual(str(btn.cget("cursor")), "hand2")
+            app.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -91,34 +91,25 @@ class AboutTabMixin:
         links_row.pack(fill="x", padx=14, pady=(10, 12))
         tk.Label(links_row, text="GitHub:", bg=C["panel"], fg=C["muted"],
                  font=UF(9)).pack(side="left")
-        tk.Button(
-            links_row, text=GITHUB_REPO,
-            bg=C["panel"], fg=C["accent"],
-            activebackground=C["panel2"], activeforeground=C["accent2"],
-            relief="flat", bd=0, highlightthickness=0, cursor="hand2",
-            font=UF(9, "underline"),
-            command=lambda: _open_url(f"https://github.com/{GITHUB_REPO}"),
-        ).pack(side="left", padx=(4, 14))
+        styled_button(
+            links_row, GITHUB_REPO,
+            lambda: _open_url(f"https://github.com/{GITHUB_REPO}"),
+            ghost=True, small=True,
+        ).pack(side="left", padx=(6, 12))
         tk.Label(links_row, text="Upstream:", bg=C["panel"], fg=C["muted"],
                  font=UF(9)).pack(side="left")
-        tk.Button(
-            links_row, text="yumiusb.com/yumi_py/",
-            bg=C["panel"], fg=C["accent"],
-            activebackground=C["panel2"], activeforeground=C["accent2"],
-            relief="flat", bd=0, highlightthickness=0, cursor="hand2",
-            font=UF(9, "underline"),
-            command=lambda: _open_url("https://yumiusb.com/yumi_py/"),
-        ).pack(side="left", padx=(4, 14))
+        styled_button(
+            links_row, "yumiusb.com/yumi_py/",
+            lambda: _open_url("https://yumiusb.com/yumi_py/"),
+            ghost=True, small=True,
+        ).pack(side="left", padx=(6, 12))
         tk.Label(links_row, text="Enjoying YUMI?", bg=C["panel"], fg=C["muted"],
                  font=UF(9)).pack(side="left")
-        tk.Button(
-            links_row, text="Support us",
-            bg=C["panel"], fg=C["accent"],
-            activebackground=C["panel2"], activeforeground=C["accent2"],
-            relief="flat", bd=0, highlightthickness=0, cursor="hand2",
-            font=UF(9, "underline"),
-            command=lambda: _open_url("https://yumiusb.com/donate/"),
-        ).pack(side="left", padx=(4, 0))
+        styled_button(
+            links_row, "Support us",
+            lambda: _open_url("https://yumiusb.com/donate/"),
+            ghost=True, small=True,
+        ).pack(side="left", padx=(6, 0))
 
         # ── Privileges Card ──────────────────────────────────────────────────
         priv = make_about_card("Administrator / Root Privileges")

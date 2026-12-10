@@ -86,12 +86,12 @@ class ToolsTabMixin:
                                      self.on_install_os_image_click, accent=True)).pack(side="left")
         tk.Label(osimg_btn_row, text="Don't have the image?", bg=C["panel"], fg=C["muted"],
                  font=UF(9)).pack(side="left", padx=(14, 0))
-        get_os = tk.Button(osimg_btn_row, text="Download PendriveLinux OS", highlightthickness=0,
-                           command=lambda: _open_url(PENDRIVELINUX_OS_URL), bg=C["panel"],
-                           fg=C["accent"], activebackground=C["panel2"],
-                           activeforeground=C["accent2"], relief="flat", bd=0,
-                           cursor="hand2", font=UF(9, "underline"))
-        get_os.pack(side="left", padx=(4, 0))
+        get_os = styled_button(
+            osimg_btn_row, "Download PendriveLinux OS",
+            lambda: _open_url(PENDRIVELINUX_OS_URL),
+            ghost=True, small=True,
+        )
+        get_os.pack(side="left", padx=(8, 0))
         add_tooltip(get_os, "Opens pendrivelinux.com/os. Download pendrivelinux-os.img.xz and "
                             "pick it here as it is - no need to unpack it.")
 
@@ -278,12 +278,12 @@ class ToolsTabMixin:
         tk.Label(hint_row, text="Want to keep your YUMI drive and add an ISO alongside "
                                 "the others instead?", bg=C["panel"], fg=C["muted"],
                  font=UF(9), wraplength=400, justify="left", anchor="w").pack(side="left")
-        go_create = tk.Button(hint_row, highlightthickness=0, text="Go to Create",
-                              command=lambda: self.switch_tab("create"), bg=C["panel"],
-                              fg=C["accent"], activebackground=C["panel2"],
-                              activeforeground=C["accent"], relief="flat", bd=0,
-                              cursor="hand2", font=UF(9, "underline"))
-        go_create.pack(side="left", padx=(6, 0))
+        go_create = styled_button(
+            hint_row, "Go to Create",
+            lambda: self.switch_tab("create"),
+            ghost=True, small=True,
+        )
+        go_create.pack(side="left", padx=(8, 0))
         make_check(write_box, "Check the drive afterwards (recommended)", self.verify_write_var)
         if IS_WINDOWS:
             make_check(write_box,

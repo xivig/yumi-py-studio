@@ -455,29 +455,14 @@ class CreateTabMixin:
         links_row.pack(fill="x", padx=12, pady=(6, 0))
         self._detail_dl_url: str = ""
         self._detail_hp_url: str = ""
-        self.detail_hp = tk.Button(
-            links_row, text="", bg=C["panel"], fg=C["muted"],
-            activebackground=C["panel2"], activeforeground=C["text"],
-            relief="flat", bd=0, highlightthickness=0, cursor="hand2",
-            font=UF(9),
-            command=self.on_open_homepage,
+        self.detail_hp = styled_button(
+            links_row, "↗ Homepage", self.on_open_homepage,
+            ghost=True, small=True,
         )
-        self.detail_hp.pack(side="left")
-        self.detail_hp.bind("<Enter>", lambda _e: self.detail_hp.configure(fg=C["text"]), add="+")
-        self.detail_hp.bind("<Leave>", lambda _e: self.detail_hp.configure(fg=C["muted"]), add="+")
-        self.detail_link_sep = tk.Label(links_row, text="", bg=C["panel"], fg=C["muted"],
-                                        font=UF(9))
-        self.detail_link_sep.pack(side="left")
-        self.detail_dl = tk.Button(
-            links_row, text="", bg=C["panel"], fg=C["accent"],
-            activebackground=C["panel2"], activeforeground=C["accent2"],
-            relief="flat", bd=0, highlightthickness=0, cursor="hand2",
-            font=UF(9, "bold"),
-            command=self.on_open_download,
+        self.detail_dl = styled_button(
+            links_row, "↓ Download", self.on_open_download,
+            ghost=True, small=True, bold=True,
         )
-        self.detail_dl.pack(side="left")
-        self.detail_dl.bind("<Enter>", lambda _e: self.detail_dl.configure(fg=C.get("accent_hi", C["accent2"])), add="+")
-        self.detail_dl.bind("<Leave>", lambda _e: self.detail_dl.configure(fg=C["accent"]), add="+")
 
         self.detail_desc = tk.Label(detail_body, text="", bg=C["panel"], fg=C["muted"],
                                     font=UF(9), wraplength=540,
@@ -677,8 +662,9 @@ class CreateTabMixin:
             self.detail_cat.pack_forget()
             self._detail_hp_url = ""
             self._detail_dl_url = ""
-            for lbl in (self.detail_cat, self.detail_pattern, self.detail_desc,
-                        self.detail_hp, self.detail_link_sep, self.detail_dl):
+            self.detail_hp.pack_forget()
+            self.detail_dl.pack_forget()
+            for lbl in (self.detail_cat, self.detail_pattern, self.detail_desc):
                 lbl.configure(text="")
         except Exception:
             ignored()
@@ -880,17 +866,17 @@ class CreateTabMixin:
                     self.detail_installed_badge.pack(side="right", padx=(6, 0))
             else:
                 self.detail_installed_badge.pack_forget()
-        # Homepage link
+        # Homepage & download action pills (show only when URL exists)
         raw_hp = (d.get("hp") or "").strip()
         self._detail_hp_url = "" if raw_hp.upper() == "NONE" else raw_hp
-        self.detail_hp.configure(text="↗ Homepage" if self._detail_hp_url else "")
-        # Download link ("NONE" in distros.json means no official download link)
         raw_dl = (d.get("dl") or "").strip()
         self._detail_dl_url = "" if raw_dl.upper() == "NONE" else raw_dl
-        # Separator dot
-        both = bool(self._detail_hp_url) and bool(self._detail_dl_url)
-        self.detail_link_sep.configure(text="  ·  " if both else "")
-        self.detail_dl.configure(text="↓ Download" if self._detail_dl_url else "")
+        self.detail_hp.pack_forget()
+        self.detail_dl.pack_forget()
+        if self._detail_hp_url:
+            self.detail_hp.pack(side="left", padx=(0, 8))
+        if self._detail_dl_url:
+            self.detail_dl.pack(side="left")
         # Description & compatibility summary
         self.detail_desc.configure(text=d.get("description", ""))
         persist_type = d.get("persist", "NULL")

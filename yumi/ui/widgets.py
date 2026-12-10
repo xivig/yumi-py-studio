@@ -911,33 +911,51 @@ class ToggleSwitch(tk.Frame):
 
 
 def styled_button(parent, text, command=None, accent=False, danger=False,
-                  success=False, small=False, bold=False, **kw):
-    if success:
+                  success=False, ghost=False, pill=False, small=False,
+                  bold=False, **kw):
+    """Create a smooth rounded Studio button with hover, disabled, and resize sync."""
+    if ghost:
+        bg = _blend_hex(C["panel"], C["panel2"], 0.65)
+        fg = C["accent"]
+        hover_bg = C["panel2"]
+        border_c = C.get("border", "#24314a")
+        hover_border = C["accent"]
+        dis_bg = C["panel"]
+        dis_border = C["border"]
+    elif success:
         bg = C["success"]
         fg = "#062116" if THEME == "dark" else "#ffffff"
         hover_bg = _blend_hex(bg, "#ffffff", 0.14) if THEME == "dark" else _blend_hex(bg, "#000000", 0.12)
         border_c = bg
         hover_border = hover_bg
+        dis_bg = _blend_hex(C["panel2"], bg, 0.25)
+        dis_border = dis_bg
     elif accent:
         bg = C["accent"]
         fg = "#ffffff"
         hover_bg = C.get("accent_hi", _blend_hex(bg, "#ffffff", 0.12))
         border_c = bg
         hover_border = hover_bg
+        dis_bg = _blend_hex(C["panel2"], bg, 0.25)
+        dis_border = dis_bg
     elif danger:
         bg = C["danger"]
         fg = "#ffffff" if THEME == "light" else "#1f080a"
         hover_bg = _blend_hex(bg, "#ffffff", 0.14) if THEME == "dark" else _blend_hex(bg, "#000000", 0.12)
         border_c = bg
         hover_border = hover_bg
+        dis_bg = _blend_hex(C["panel2"], bg, 0.22)
+        dis_border = dis_bg
     else:
         bg = C["panel2"]
         fg = C["text"]
         hover_bg = C.get("panel3", C["border"])
         border_c = C.get("border_hi", C["border"])
         hover_border = C["accent"]
+        dis_bg = C["panel"]
+        dis_border = C["border"]
 
-    pad = (12, 6) if small else (16, 8)
+    pad = (14, 6) if small else (18, 9)
     weight = "bold" if (bold or accent or success or danger) else "normal"
     btn_font = UF(9 if small else 10, weight)
 
@@ -949,21 +967,38 @@ def styled_button(parent, text, command=None, accent=False, danger=False,
         outer_bg = C["bg"]
 
     if _PIL_AVAILABLE:
-        try:
-            import tkinter.font as _tkfont
-            fobj = _tkfont.Font(font=btn_font)
-            init_w = max(scaled(32 if small else 48), fobj.measure(text) + pad[0] * 2)
-            init_h = max(scaled(28 if small else 35), fobj.metrics("linespace") + pad[1] * 2)
-        except Exception:
-            init_w, init_h = (84, 28) if small else (120, 35)
-        rad = min(scaled(10), max(4, min(init_w, init_h) // 2 - 1))
-        img_norm = _make_round_rect_img(init_w, init_h, rad, bg, border_c, outer_bg, master=parent)
-        img_hover = _make_round_rect_img(init_w, init_h, rad, hover_bg, hover_border, outer_bg, master=parent)
+        def _measure_text(txt_val: str):
+            try:
+                import tkinter.font as _tkfont
+                fobj = _tkfont.Font(font=btn_font)
+                w_m = max(scaled(34 if small else 52), fobj.measure(str(txt_val or "")) + pad[0] * 2)
+                h_m = max(scaled(28 if small else 36), fobj.metrics("linespace") + pad[1] * 2)
+                return w_m, h_m
+            except Exception:
+                return (88, 28) if small else (126, 36)
+
+        def _pill_radius(rw: int, rh: int) -> int:
+            max_r = max(5, min(rw, rh) // 2 - 1)
+            if pill:
+                return max_r
+            return min(scaled(12), max_r)
+
+        def _build_pill_imgs(rw: int, rh: int, master_w):
+            r = _pill_radius(rw, rh)
+            n_img = _make_round_rect_img(rw, rh, r, bg, border_c, outer_bg, master=master_w)
+            h_img = _make_round_rect_img(rw, rh, r, hover_bg, hover_border, outer_bg, master=master_w)
+            d_img = _make_round_rect_img(rw, rh, r, dis_bg, dis_border, outer_bg, master=master_w)
+            return [n_img, h_img, d_img]
+
+        init_w, init_h = _measure_text(text)
+        init_imgs = _build_pill_imgs(init_w, init_h, parent)
+        init_state = str(kw.get("state", "normal"))
+        start_img = init_imgs[2] if init_state == "disabled" and init_imgs[2] is not None else init_imgs[0]
         btn = tk.Button(
             parent,
             text=text,
             command=command,
-            image=img_norm if img_norm is not None else "",
+            image=start_img if start_img is not None else "",
             compound="center",
             bg=outer_bg,
             fg=fg,
@@ -971,7 +1006,7 @@ def styled_button(parent, text, command=None, accent=False, danger=False,
             activeforeground=fg,
             disabledforeground=C["muted"],
             relief="flat",
-            cursor="hand2",
+            cursor="hand2" if init_state != "disabled" else "arrow",
             font=btn_font,
             padx=0,
             pady=0,
@@ -979,20 +1014,66 @@ def styled_button(parent, text, command=None, accent=False, danger=False,
             highlightthickness=0,
             **kw,
         )
-        btn._pill_imgs = [img_norm, img_hover]
+        btn._pill_imgs = init_imgs
         btn._init_pill_sz = (init_w, init_h)
         btn._last_pill_sz = (init_w, init_h)
         btn._pill_hovered = False
 
+        _orig_configure = btn.configure
+
+        def _select_active_img():
+            try:
+                st = str(btn.cget("state"))
+            except Exception:
+                st = "normal"
+            imgs = btn._pill_imgs
+            if st == "disabled" and len(imgs) > 2 and imgs[2] is not None:
+                return imgs[2]
+            if btn._pill_hovered and imgs[1] is not None:
+                return imgs[1]
+            return imgs[0]
+
         def _sync_pill(w: int, h: int):
             rw = max(btn._init_pill_sz[0], w - 2)
             rh = max(btn._init_pill_sz[1], h - 2)
-            r = min(scaled(10), max(4, min(rw, rh) // 2 - 1))
-            n_img = _make_round_rect_img(rw, rh, r, bg, border_c, outer_bg, master=btn)
-            h_img = _make_round_rect_img(rw, rh, r, hover_bg, hover_border, outer_bg, master=btn)
-            if n_img is not None and h_img is not None:
-                btn._pill_imgs = [n_img, h_img]
-                btn.configure(image=h_img if btn._pill_hovered else n_img)
+            imgs = _build_pill_imgs(rw, rh, btn)
+            if imgs[0] is not None and imgs[1] is not None:
+                btn._pill_imgs = imgs
+                img_sel = _select_active_img()
+                if img_sel is not None:
+                    _orig_configure(image=img_sel)
+
+        def _pill_configure(cnf=None, **kwargs):
+            merged = {}
+            if isinstance(cnf, dict):
+                merged.update(cnf)
+            elif cnf is not None and not kwargs:
+                return _orig_configure(cnf)
+            merged.update(kwargs)
+
+            res = _orig_configure(cnf, **kwargs) if (cnf is not None and kwargs) else _orig_configure(**merged)
+
+            if "state" in merged:
+                st = str(merged["state"])
+                if st == "disabled":
+                    btn._pill_hovered = False
+                _orig_configure(cursor="arrow" if st == "disabled" else "hand2")
+
+            if "text" in merged:
+                mw, mh = _measure_text(merged["text"])
+                btn._init_pill_sz = (mw, mh)
+                cur_w = max(mw, btn._last_pill_sz[0]) if btn.winfo_width() > mw + 4 else mw
+                cur_h = max(mh, btn._last_pill_sz[1]) if btn.winfo_height() > mh + 4 else mh
+                btn._last_pill_sz = (cur_w, cur_h)
+                _sync_pill(cur_w, cur_h)
+            elif "state" in merged:
+                img_sel = _select_active_img()
+                if img_sel is not None:
+                    _orig_configure(image=img_sel)
+            return res
+
+        btn.configure = _pill_configure
+        btn.config = _pill_configure
 
         def _on_cfg(e):
             if e.width <= 4 or e.height <= 4:
@@ -1007,16 +1088,18 @@ def styled_button(parent, text, command=None, accent=False, danger=False,
             try:
                 if str(btn.cget("state")) != "disabled":
                     btn._pill_hovered = True
-                    if btn._pill_imgs[1] is not None:
-                        btn.configure(image=btn._pill_imgs[1])
+                    img_sel = _select_active_img()
+                    if img_sel is not None:
+                        _orig_configure(image=img_sel)
             except Exception:
                 pass
 
         def _on_leave(_e=None):
             try:
                 btn._pill_hovered = False
-                if btn._pill_imgs[0] is not None:
-                    btn.configure(image=btn._pill_imgs[0])
+                img_sel = _select_active_img()
+                if img_sel is not None:
+                    _orig_configure(image=img_sel)
             except Exception:
                 pass
 
