@@ -15,12 +15,13 @@ from yumi_engine.core import (
 )
 from yumi_engine.drives import yumi_root
 
-APP_VERSION = "1.1.18"
+APP_VERSION = "1.1.19"
 GITHUB_REPO = "xivig/yumi-py-studio"
 REPO_DESCRIPTION = (
     "Cross-platform multiboot USB creator (Ventoy + PendriveLinux) — "
-    "YUMI Py Studio Edition with hardened LAN Share, strict download & "
-    "disk identity verification, and automated Windows/Linux builds."
+    "YUMI Py Studio Edition with Bootstrap 5 Studio UI, Fast File Clone/Backup, "
+    "hardened LAN Share, strict download & disk identity verification, and "
+    "automated Windows/Linux CI/CD releases."
 )
 UPDATE_CHECK_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 UPDATE_DOWNLOAD_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"

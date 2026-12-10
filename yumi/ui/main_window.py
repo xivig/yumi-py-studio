@@ -474,22 +474,24 @@ class YumiApp(
         dock = tk.Frame(parent, bg=C["panel"])
         dock.pack(fill="x", side="bottom")
         self.progress_sec = tk.Frame(dock, bg=C["panel"])
-        self.progress_sec.pack(fill="x", padx=18, pady=(7, 10))
+        self.progress_sec.pack(fill="x", padx=14, pady=(7, 10))
 
         title_row = tk.Frame(self.progress_sec, bg=C["panel"])
         title_row.pack(fill="x", pady=(0, 4))
-        # Pack right-side controls first in their own container so long progress
-        # labels on the left can never overlap or push out Timer/Cancel/Copy/Diag.
+        # Pack right-side controls first in their own container, and place left
+        # controls inside a propagate-disabled container so long labels can never
+        # overlap or push out Timer/Cancel/Copy/Diag on narrow or Linux X11 layouts.
         right_box = tk.Frame(title_row, bg=C["panel"])
-        right_box.pack(side="right", padx=(8, 0))
+        right_box.pack(side="right", padx=(6, 0))
+        self._prog_right_box = right_box
         self._prog_diag_btn = styled_button(
             right_box, "Diagnostics…", self.open_diagnostics_dialog, small=True)
-        self._prog_diag_btn.pack(side="right", padx=(6, 0))
+        self._prog_diag_btn.pack(side="right", padx=(4, 0))
         add_tooltip(self._prog_diag_btn, "Open searchable logs, error classification, operation audit history & export (Ctrl+D).")
         self._prog_copy_btn = styled_button(
             right_box, "Copy log", self._on_copy_diagnostics, small=True)
-        self._prog_copy_btn.pack(side="right", padx=(6, 0))
-        self._prog_timer_lbl = tk.Label(right_box, text="", bg=C["panel"], fg=C["muted"], font=UF(9))
+        self._prog_copy_btn.pack(side="right", padx=(4, 0))
+        self._prog_timer_lbl = tk.Label(right_box, text="", bg=C["panel"], fg=C["muted"], font=UF(8))
         add_tooltip(self._prog_copy_btn,
                     "Copy this log plus your version, system and drive details to the clipboard, "
                     "ready to paste into a bug report.")
@@ -501,7 +503,17 @@ class YumiApp(
                     "likely needs to be run again (or Wipe & Format) before "
                     "it's usable.")
 
-        self._prog_status_dot = tk.Canvas(title_row, width=scaled(15), height=scaled(15),
+        left_box = tk.Frame(title_row, bg=C["panel"], height=scaled(28))
+        left_box.pack(side="left", fill="both", expand=True)
+        left_box.pack_propagate(False)
+        self._prog_left_box = left_box
+        right_box.bind(
+            "<Configure>",
+            lambda e, lb=left_box: lb.configure(height=max(scaled(26), e.height)) if e.height > 1 else None,
+            add="+",
+        )
+
+        self._prog_status_dot = tk.Canvas(left_box, width=scaled(15), height=scaled(15),
                                           bg=C["panel"], highlightthickness=0, bd=0)
         self._prog_status_dot.pack(side="left", padx=(0, 6))
         draw_bs_icon(self._prog_status_dot, "activity", C["muted"], size=scaled(14))
@@ -522,23 +534,23 @@ class YumiApp(
 
         self._prog_status_dot.configure = _dot_cfg
         self._prog_status_dot.config = _dot_cfg
-        self._prog_title_lbl = tk.Label(title_row, text="Activity & Progress",
+        self._prog_title_lbl = tk.Label(left_box, text="Activity & Progress",
                                         bg=C["panel"], fg=C["text"],
                                         font=UF(9, "bold"))
         self._prog_title_lbl.pack(side="left")
         self._prog_stage_lbl = RoundedBadge(
-            title_row, text="IDLE", bg=C["panel2"], fg=C["muted"],
-            border=C["border"], outer_bg=C["panel"], font=UF(7, "bold"), padx=8, pady=2,
+            left_box, text="IDLE", bg=C["panel2"], fg=C["muted"],
+            border=C["border"], outer_bg=C["panel"], font=UF(7, "bold"), padx=6, pady=2,
         )
-        self._prog_stage_lbl.pack(side="left", padx=(8, 0))
+        self._prog_stage_lbl.pack(side="left", padx=(6, 0))
         self._prog_verify_lbl = RoundedBadge(
-            title_row, text="", bg=C["panel2"], fg=C["muted"],
-            border=C["border"], outer_bg=C["panel"], font=UF(7, "bold"), padx=8, pady=2,
+            left_box, text="", bg=C["panel2"], fg=C["muted"],
+            border=C["border"], outer_bg=C["panel"], font=UF(7, "bold"), padx=6, pady=2,
         )
-        self._prog_pct_lbl = tk.Label(title_row, text="Idle",
+        self._prog_pct_lbl = tk.Label(left_box, text="Idle",
                                       bg=C["panel"], fg=C["muted"],
                                       font=UF(8, "bold"), anchor="w", width=1)
-        self._prog_pct_lbl.pack(side="left", padx=(10, 0), fill="x", expand=True)
+        self._prog_pct_lbl.pack(side="left", padx=(6, 0), fill="x", expand=True)
         self._prog_pct_lbl.bind("<Configure>", lambda _e: self._fit_prog_pct_text(), add="+")
         # Outcome card with next steps, shown when a job ends (see _show_finish_card).
         self._finish_card = tk.Frame(self.progress_sec, bg=C["panel2"], highlightthickness=1,

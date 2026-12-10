@@ -1,5 +1,22 @@
 # YUMI Py changelog
 
+## 1.1.19
+- **Bootstrap 5 Studio UI & Responsive Layout**:
+  - Redesigned theme palettes (`yumi_engine/theme.py`) with Bootstrap 5 design tokens (`bs_primary`, `bs_indigo`, semantic alert/badge/button styles) across both Dark and Light modes, paired with custom vector-drawn Bootstrap Icons (`yumi/ui/icons.py`).
+  - Standardized all application buttons and Diagnostics filter controls into smooth rounded capsule pills (`pill=True`, `RoundedBadge`) with consistent icon spacing, padding, and dialog footers.
+  - Replaced native Windows/OS `messagebox` popups with Elite Studio themed dialogs (`yumi/ui/dialogs.py`) and redesigned the Clone destination picker with prominent selectable drive cards.
+  - Eliminated UI-thread stalls by offloading disk identity/protection probes, drive sizing, and destination discovery into background workers across `on_clone_click`, `on_backup_click`, `on_write_image_click`, and `on_prepare_click`, and isolated the progress header (`_build_progress_panel` / `_fit_prog_pct_text`) so left labels never overlap right-side controls on narrow or Linux X11/Xvfb layouts.
+- **Fast File Clone, Fast File Backup & Windows Multi-Partition Reliability**:
+  - Added **Fast File Clone** (`yumi_engine/imaging.py`) for Ventoy/YUMI drives, standard single-partition drives, and GPT/MSR or small auxiliary EFI drives — copying only active files instead of cloning blank disk sectors, backed by 16 MiB double-buffered I/O and MBR tail-trim.
+  - Resolved Windows VDS error `2147755356` on removable multi-partition disks by cleaning/formatting Partition 1 first via Win32 `IOCTL_DISK_SET_DRIVE_LAYOUT_EX` (with `DiskPart` rescan, `format.com`, and PowerShell `Format-Volume` fallbacks) before appending the EFI tail partition.
+  - Added **Fast File Backup** (`.zip` archive with SHA-256 manifest) and **Fast File Restore** alongside sector-level raw `.img` backup and restore.
+  - Fixed Python 3.10/3.11 f-string compatibility in `yumi_engine/imaging.py`, restored `_windows_disk_identity_and_protection` compatibility in `yumi_engine/drives.py`, and suppressed expected `WinError 1005` noise on RAW volumes.
+- **PortableEMU (QEMU) Download & Verification**:
+  - Updated `InstalledTabMixin._ensure_qemu_then` (`yumi/ui/tabs/installed_tab.py`) to check `fetch_qemu.resolve_expected_sha256` off-thread; prompts the user with an explicit warning when upstream publishes no `.sha256` file and passes `allow_unverified=True` only on approval while keeping `fetch_qemu.py` fail-closed by default, and fixed the recovery hint in `yumi/ui/dialogs.py`.
+  - Updated `validate_qemu_zip_archive` and `_extract_validated_zip` in `fetch_qemu.py` to recognize exact top-level upstream helper entries (`PortableEMU/run-emu.cmd`, `PortableEMU/UsbDriveInfo.exe`) and skip extracting them onto disk while continuing to reject scripts and unexpected executables everywhere else.
+- **CI/CD & Automated Verification**:
+  - Fixed Linux X11 CI test compatibility in `test_diagnostics_and_wizard_dialogs_open_cleanly` and expanded `test_blocking_click_handlers_use_background_offload` to verify both Windows and Linux clone-probe paths cleanly across `ubuntu-latest` and `windows-latest`, alongside automated `CHANGELOG.md` notes extraction during GitHub Release publishing.
+
 ## 1.1.18
 - **Disk Capacity & Post-Format Validation**:
   - Fixed `run_prepare`, `run_wipe`, and `_run_flash_image_inner` reading `live_fp.get("size")` instead of `"size_bytes"` (which caused `destination capacity could not be determined (0 bytes)` on real Windows and Linux drives); added `fingerprint_size_bytes()` in `yumi_engine/job_state.py`.

@@ -241,7 +241,21 @@ jobs:
             TAG="v${VER}"
           fi
           echo "Publishing assets to release ${TAG}..."
+          VER_NO_V="${TAG#v}"
+          NOTES_FILE="release-notes.md"
+          python3 - "$VER_NO_V" "$NOTES_FILE" << 'PYEOF'
+          import pathlib, re, sys
+          ver, out = sys.argv[1], sys.argv[2]
+          txt = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(rf"^##\s+{re.escape(ver)}\s*\n(.*?)(?=^##\s+|\Z)", txt, re.M | re.S)
+          if m and m.group(1).strip():
+              pathlib.Path(out).write_text(m.group(1).strip() + "\n", encoding="utf-8")
+          PYEOF
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "YUMI Py Studio ${TAG}" --generate-notes
+            if [ -s "$NOTES_FILE" ]; then
+              gh release create "$TAG" --title "YUMI Py Studio ${TAG}" --notes-file "$NOTES_FILE"
+            else
+              gh release create "$TAG" --title "YUMI Py Studio ${TAG}" --generate-notes
+            fi
           fi
           gh release upload "$TAG" release-assets/* --clobber

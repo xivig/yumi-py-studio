@@ -365,10 +365,18 @@ class JobControllerMixin:
             return
         try:
             avail = lbl.winfo_width()
+            mapped = bool(lbl.winfo_ismapped())
+            rb = getattr(self, "_prog_right_box", None)
+            if mapped and rb is not None and rb.winfo_ismapped():
+                avail = min(avail, max(0, rb.winfo_rootx() - lbl.winfo_rootx() - 4))
         except Exception:
             avail = 0
+            mapped = False
         if avail <= 24:
-            shown = full if len(full) <= 70 else full[:67].rstrip() + "\u2026"
+            if mapped:
+                shown = ""
+            else:
+                shown = full if len(full) <= 70 else full[:67].rstrip() + "\u2026"
             if lbl.cget("text") != shown:
                 lbl.configure(text=shown)
             return

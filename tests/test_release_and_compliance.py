@@ -41,7 +41,7 @@ class TestReleaseAuditAndCompliance(unittest.TestCase):
     def test_checksum_manifest_write_verify_and_tamper_detection(self):
         with tempfile.TemporaryDirectory() as td:
             dist_dir = Path(td)
-            artifact = dist_dir / "yumi_py-1.1.18.exe"
+            artifact = dist_dir / "yumi_py-1.1.19.exe"
             artifact.write_bytes(b"MOCK_RELEASE_BINARY_PAYLOAD")
             manifest = release_audit.write_checksums(dist_dir)
             self.assertTrue(manifest.is_file())
@@ -118,7 +118,7 @@ class TestReleaseAuditAndCompliance(unittest.TestCase):
                 )
                 self.assertEqual(rel_win["version"], "9.9.9")
                 self.assertEqual(rel_win["asset_name"], "yumi_py-9.9.9.exe")
-                self.assertTrue(update_service.is_newer_version(rel_win["version"], "1.1.18"))
+                self.assertTrue(update_service.is_newer_version(rel_win["version"], "1.1.19"))
 
                 rel_lin = update_service.fetch_latest_release(
                     check_url=f"http://127.0.0.1:{port}/releases/latest",

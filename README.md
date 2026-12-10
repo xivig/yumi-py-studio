@@ -1,9 +1,9 @@
-# YUMI Py Studio — Your Universal Multiboot Installer (v1.1.18)
+# YUMI Py Studio — Your Universal Multiboot Installer (v1.1.19)
 
 > **Unofficial Community Fork & Enhanced Edition** based on official **YUMI Py v1.1.16** ([yumiusb.com/yumi_py](https://yumiusb.com/yumi_py/)).  
 > Full credit for the original YUMI / YUMI Py architecture, Ventoy integration, PendriveLinux OS boot support, and distribution catalog belongs to the upstream **YUMI Project**.
 
-A cross-platform Python/Tkinter multiboot USB creator powered by Ventoy. Supports preparing drives, adding multiple Linux/Windows/utility ISOs, persistence files, Windows-on-VHD, PendriveLinux OS images, Auto Download, Drive Tools (backup/restore/clone/wipe with physical device fingerprint safety checks), QEMU test booting, and authenticated LAN Share.
+A cross-platform Python/Tkinter multiboot USB creator powered by Ventoy with a Bootstrap 5-inspired Studio UI. Supports preparing drives, installing multiple Linux/Windows/utility ISOs, persistence files, Windows-on-VHD, PendriveLinux OS images, Auto Download, non-blocking Drive Tools (**Fast File Backup/Restore**, **Fast File Clone**, raw backup/restore/clone/wipe with physical device fingerprint safety checks), QEMU test booting, verified self-updates, and authenticated LAN Share.
 
 ## Requirements
 
@@ -80,10 +80,22 @@ These scripts automatically detect Python 3.9+ (`py -3.9`, `py -3`, or `python`)
 - **Windows**: Run `python fetch_qemu.py` to install PortableEMU into `PortableEMU/qemu-windows/`, or place `PortableEMU/qemu-windows/` on your USB drive (YUMI also offers automatic download in the **Installed** tab). Both `.iso` (CD-ROM) and `.img`/`.vhd`/`.vhdx` (USB disk snapshot + BIOS/UEFI OVMF auto-detection) images are supported.
 - **Linux**: Install system QEMU (`sudo apt install qemu-system-x86 qemu-kvm` or your distro's equivalent).
 
+## Key Highlights in Studio Edition
+
+- **Bootstrap 5 Studio Interface & Icons**: Polished Dark and Light themes with rounded capsule buttons, status badges, non-blocking background probes, themed confirmation dialogs, prominent destination drive cards, Pinorama-style Diagnostics, First-Run Setup Wizard, and Drive Dashboard telemetry.
+- **Fast File Backup, Restore & Clone**: File-level `.zip` backup/restore with SHA-256 manifests and **Fast File Clone** (skipping empty disk space on Ventoy/YUMI, single-partition, GPT/MSR, and small-EFI removable USB drives, backed by Win32 `SET_DRIVE_LAYOUT_EX` and double-buffered I/O) alongside full raw sector `.img` operations.
+- **Safety-First Disk Protection**: Physical device fingerprint matching, capacity validation, post-format partition layout checks, `YUMIDRV`/`UUIDRV`/`APPND` locks, `dry_run` previews, crash-persistent `JobPhase` state, and append-only audit trails.
+- **Verified Toolchain & Auto-Update**: Fail-closed `fetch_ventoy.py` and `fetch_qemu.py` (with explicit UI confirmation when upstream PortableEMU lacks a published `.sha256`, zip-slip/member checks, and atomic installs), plus in-app GitHub Releases auto-update with `SHA256SUMS.txt` and binary header verification.
+- **Authenticated LAN Share**: Token-protected HTTP(S)/TLS browser VNC console with localhost-bound `websockify` relay, per-session WebSocket tokens, rate limiting, IP restrictions, and pinned noVNC integrity checks.
+
+## Automated CI/CD & Releases
+
+GitHub Actions (`.github/workflows/ci.yml`) runs syntax compilation, `scripts/release_audit.py`, and cross-platform tests on **Ubuntu** (`xvfb-run`) and **Windows** (Python 3.11 & 3.12) on every push and pull request. Pushing a `v*` tag (such as `v1.1.19`) or dispatching the workflow with `publish_release=true` builds `yumi_py-<version>.exe` (Windows Nuitka) and `yumi_py-<version>` (Linux PyInstaller + Xft Tk), merges and verifies `SHA256SUMS.txt`, and publishes the GitHub Release assets automatically.
+
 ## Credits, Attribution & Licensing (GNU GPLv2)
 
-This repository is an independent modified distribution (**v1.1.18**) forked from official **YUMI Py v1.1.16** (`https://yumiusb.com/yumi_py/`). In accordance with **GNU General Public License v2** (`license.txt` and `YUMI-Copying.txt`):
+This repository is an independent modified distribution (**v1.1.19**) forked from official **YUMI Py v1.1.16** (`https://yumiusb.com/yumi_py/`). In accordance with **GNU General Public License v2** (`license.txt` and `YUMI-Copying.txt`):
 
 - **Original Work Credit**: All core YUMI / YUMI exFAT / YUMI Py design and original code remain credited to the YUMI Project (`https://yumiusb.com/yumi_py/`).
-- **Major Modifications in v1.1.17** (see `CHANGELOG.md` for full details): Windows 11-inspired Studio UI (`Dashboard`, collapsible `WORKSPACE` sidebar, anti-aliased rounded components & Light/Dark themes), `yumi/` package modularization, LAN Share HTTP(S)/TLS + localhost-only WebSocket relay security & pinned noVNC SHA-256 verification, strict QEMU & Ventoy SHA-256 archive validation, formal job state machine & operation audit trail, pre-clean/pre-command physical drive identity reconfirmation across destructive operations, and a 56-test automated mocked/loopback/temp-image verification suite.
+- **Major Modifications in v1.1.17 – v1.1.19** (see `CHANGELOG.md` for full details): Bootstrap 5-inspired Studio UI (`Dashboard`, collapsible `WORKSPACE` sidebar, rounded capsule controls, custom Bootstrap Icons & Light/Dark themes), `yumi/` package modularization, **Fast File Backup/Restore/Clone**, LAN Share HTTP(S)/TLS + localhost-only WebSocket relay security & pinned noVNC SHA-256 verification, strict QEMU & Ventoy SHA-256/archive validation, formal job state machine & operation audit trail, pre-clean/pre-command physical drive identity reconfirmation across destructive operations, verified GitHub Releases auto-updater, automated CI/CD multi-OS builds, and an automated mocked/loopback/temp-image verification suite (`tests/`).
 - **License**: Distributed under the **GNU General Public License v2** (`license.txt`, `YUMI-Copying.txt`). Third-party component licenses and attributions are preserved in `THIRD_PARTY_NOTICES.txt` and `websockify-COPYING.txt`.

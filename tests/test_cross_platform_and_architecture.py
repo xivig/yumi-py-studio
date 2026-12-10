@@ -26,6 +26,7 @@ class TestCrossPlatformCompatibility(unittest.TestCase):
         import queue
         self.assertEqual(yumi.ui.system_helpers._parse_version("1.1.17"), (1, 1, 17))
         self.assertEqual(yumi.ui.system_helpers._parse_version("1.1.18"), (1, 1, 18))
+        self.assertEqual(yumi.ui.system_helpers._parse_version("1.1.19"), (1, 1, 19))
         self.assertEqual(yumi.ui.system_helpers._parse_version("1.10.2-rc1"), (1, 10, 2))
         q = queue.Queue()
         mock_proc = mock.MagicMock()
@@ -384,15 +385,23 @@ class TestRefactoredArchitectureAndHeadlessTkSmoke(unittest.TestCase):
 
             self.assertEqual(len(bg_calls), 4, f"Expected all 4 click handlers to use _run_bg_action, got {bg_calls}")
 
-            # Verify the Clone work closure executes cleanly without NameError on Windows
+            # Verify the Clone work closure executes cleanly on both Windows and Linux paths
             fake_ident = {"size_gb": 57.8, "model": "USB", "serial": "123", "bus_type": "USB"}
-            with mock.patch("yumi_engine.drives._windows_disk_identity_by_index", return_value=fake_ident), \
+            with mock.patch("yumi.ui.tabs.tools_tab.IS_WINDOWS", True), \
+                 mock.patch("yumi_engine.drives._windows_disk_identity_by_index", return_value=fake_ident), \
                  mock.patch("yumi_engine.drives._target_protection_windows", return_value="ok"), \
                  mock.patch("yumi.ui.tabs.tools_tab._windows_disk_total_bytes", return_value=62_000_000_000), \
                  mock.patch("yumi.ui.tabs.tools_tab.detect_drive_systems", return_value=[]):
                 clone_probe = bg_calls[0][1]()
             self.assertEqual(clone_probe["dst_device"], "6")
             self.assertEqual(clone_probe["id_prot"], (fake_ident, "ok"))
+
+            with mock.patch("yumi.ui.tabs.tools_tab.IS_WINDOWS", False), \
+                 mock.patch("yumi.ui.tabs.tools_tab._linux_disk_total_bytes", return_value=62_000_000_000), \
+                 mock.patch("yumi.ui.tabs.tools_tab.detect_drive_systems", return_value=[]):
+                clone_probe_lin = bg_calls[0][1]()
+            self.assertEqual(clone_probe_lin["dst_device"], "F:")
+            self.assertIsNone(clone_probe_lin["id_prot"])
 
             diag_threads = []
             diag = yumi.ui.dialogs.DiagnosticsDialog(app, ["line1"], drive=src_drv)
