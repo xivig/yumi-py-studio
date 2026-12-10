@@ -36,7 +36,7 @@ class MultiTabMixin:
         tk.Label(hdr, text="Add Multiple ISO / IMG / VHD(x) Files", bg=C["bg"], fg=C["text"],
                  font=UF(13, "bold")).pack(side="left")
         styled_button(hdr, "Browse for files…", self._browse_multiple_isos,
-                      accent=True, small=True).pack(side="right")
+                      accent=True, small=True, icon="folder2-open").pack(side="right")
         divider(f).pack(fill="x", padx=18, pady=(10, 0))
 
         outer = tk.Frame(f, bg=C["bg"])
@@ -59,7 +59,7 @@ class MultiTabMixin:
         self._dl_strip_lbl.pack(side="left", fill="x", expand=True, padx=10, pady=6)
         styled_button(self._dl_strip, "View queue", lambda: self.switch_tab("autodl"),
                       small=True).pack(side="right", padx=8, pady=4)
-        folder_img = self._emoji_imgs.get("📂") if IS_LINUX else None
+        folder_img = render_bs_icon("folder2-open", scaled(22), C["accent"], master=self.drop_zone)
         if folder_img:
             self.drop_zone_lbl = tk.Label(
                 self.drop_zone, image=folder_img, text=f"  {zone_note}",
@@ -69,7 +69,7 @@ class MultiTabMixin:
             self.drop_zone_lbl.image = folder_img
             self._drop_zone_prefix = "  "
         else:
-            icon_char = "📂" if IS_WINDOWS else "⊞"
+            icon_char = "+"
             self._drop_zone_prefix = f"{icon_char}  "
             self.drop_zone_lbl = tk.Label(
                 self.drop_zone, text=f"{icon_char}  {zone_note}",

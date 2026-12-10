@@ -85,10 +85,10 @@ class CreateTabMixin:
         guide_top.pack(fill="x")
         tk.Label(guide_top, text="Choose a Distribution", bg=C["bg"], fg=C["text"],
                  font=UF(12, "bold"), anchor="w").pack(side="left")
-        self._distro_count_lbl = tk.Label(
+        self._distro_count_lbl = RoundedBadge(
             guide_top, text="", bg=C["panel2"], fg=C["muted"],
-            font=UF(8, "bold"), padx=8, pady=1,
-            highlightthickness=1, highlightbackground=C["border"])
+            border=C["border"], outer_bg=C["bg"],
+            font=UF(8, "bold"), padx=9, pady=2)
         self._distro_count_lbl.pack(side="right")
 
         guide_row = tk.Frame(guide, bg=C["bg"])
@@ -107,16 +107,11 @@ class CreateTabMixin:
         )
         search_card.pack(fill="x", padx=18, pady=(10, 0))
         bar = search_card.body
-        icon_size = 20
+        icon_size = scaled(18)
         icon_canvas = tk.Canvas(bar, width=icon_size, height=icon_size,
-                                bg=C["entry_bg"], highlightthickness=0)
+                                bg=C["entry_bg"], highlightthickness=0, bd=0)
         icon_canvas.pack(side="left", padx=(10, 6), pady=6)
-        m = 3
-        icon_canvas.create_oval(m, m, icon_size - 7, icon_size - 7,
-                                outline=C["muted"], width=2)
-        icon_canvas.create_line(icon_size - 8, icon_size - 8,
-                                icon_size - 2, icon_size - 2,
-                                fill=C["muted"], width=2)
+        draw_bs_icon(icon_canvas, "search", C["muted"], size=scaled(15))
         search_entry = tk.Entry(bar, textvariable=self.search_var,
                                 bg=C["entry_bg"], fg=C["muted"],
                                 insertbackground=C["text"], relief="flat",

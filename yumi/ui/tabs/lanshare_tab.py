@@ -37,10 +37,10 @@ class LanShareTabMixin:
         hdr.pack(fill="x", padx=18, pady=(14, 0))
         tk.Label(hdr, text="LAN Share", bg=C["bg"], fg=C["text"],
                  font=UF(13, "bold")).pack(side="left")
-        self._lanshare_status_lbl = tk.Label(
-            hdr, text="●  Not running", bg=C["panel2"], fg=C["muted"],
-            font=UF(8, "bold"), padx=9, pady=2,
-            highlightthickness=1, highlightbackground=C["border"])
+        self._lanshare_status_lbl = RoundedBadge(
+            hdr, text="Not running", bg=C["panel2"], fg=C["muted"],
+            border=C["border"], outer_bg=C["bg"],
+            font=UF(8, "bold"), padx=10, pady=3)
         self._lanshare_status_lbl.pack(side="right")
         divider(f).pack(fill="x", padx=18, pady=(10, 0))
 
@@ -68,10 +68,10 @@ class LanShareTabMixin:
         row = tk.Frame(ctrl_box, bg=C["panel"])
         row.pack(fill="x", padx=14, pady=(0, 8))
         self._lanshare_start_btn = styled_button(
-            row, "Start LAN Share", self._on_lanshare_start_click, accent=True)
+            row, "Start LAN Share", self._on_lanshare_start_click, accent=True, icon="broadcast")
         self._lanshare_start_btn.pack(side="left")
         self._lanshare_stop_btn = styled_button(
-            row, "Stop", self._on_lanshare_stop_click, danger=True, small=True)
+            row, "Stop", self._on_lanshare_stop_click, danger=True, small=True, icon="x-circle")
         add_tooltip(self._lanshare_stop_btn,
                     "Stops the launcher page and closes any VMs currently "
                     "running for other devices on the network.")
@@ -150,8 +150,8 @@ class LanShareTabMixin:
         cat_hdr.pack(fill="x", padx=18, pady=(6, 4))
         tk.Label(cat_hdr, text="Available on this drive", bg=C["bg"],
                   fg=C["text"], font=UF(10, "bold")).pack(side="left")
-        styled_button(cat_hdr, "↺ Refresh", self._refresh_lanshare_catalog,
-                      small=True).pack(side="right")
+        styled_button(cat_hdr, "Refresh", self._refresh_lanshare_catalog,
+                      small=True, icon="arrow-repeat").pack(side="right")
 
         self._lanshare_list_frame = tk.Frame(inner, bg=C["bg"])
         self._lanshare_list_frame.pack(fill="both", expand=True, padx=18, pady=(2, 14))
@@ -172,14 +172,15 @@ class LanShareTabMixin:
         if running:
             self._lanshare_start_btn.pack_forget()
             self._lanshare_stop_btn.pack(side="left")
+            s_bg, s_fg, s_brd = bs_badge_colors("success")
             self._lanshare_status_lbl.configure(
-                text="●  Running", fg=C["success"], bg=C["success_soft"],
-                highlightbackground=C["success"])
+                text="Running", fg=s_fg, bg=s_bg,
+                highlightbackground=s_brd)
         else:
             self._lanshare_stop_btn.pack_forget()
             self._lanshare_start_btn.pack(side="left")
             self._lanshare_status_lbl.configure(
-                text="●  Not running", fg=C["muted"], bg=C["panel2"],
+                text="Not running", fg=C["muted"], bg=C["panel2"],
                 highlightbackground=C["border"])
             self._lanshare_url_lbl.configure(text="—")
             self._lanshare_base_url = None

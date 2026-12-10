@@ -150,7 +150,10 @@ class AboutTabMixin:
         tk.Label(theme_row, text="App Theme:", bg=C["panel"], fg=C["muted"],
                  font=UF(9), width=14, anchor="w").pack(side="left")
         other = "Light" if THEME == "dark" else "Dark"
-        styled_button(theme_row, f"Switch to {other}", self._toggle_theme, small=True).pack(side="left")
+        styled_button(
+            theme_row, f"Switch to {other}", self._toggle_theme, small=True,
+            icon=("sun" if THEME == "dark" else "moon-stars"),
+        ).pack(side="left")
         tk.Label(theme_row, text="(restarts YUMI to apply)", bg=C["panel"], fg=C["muted"],
                  font=UF(9, "italic")).pack(side="left", padx=(8, 0))
 
@@ -164,7 +167,7 @@ class AboutTabMixin:
             vtheme_row, text=status, bg=C["panel"], fg=C["text"], font=UF(9, "bold"),
         )
         self._vtheme_status_lbl.pack(side="left")
-        styled_button(vtheme_row, "Customize…", self._open_custom_theme_dialog, small=True).pack(
+        styled_button(vtheme_row, "Customize…", self._open_custom_theme_dialog, small=True, icon="sliders").pack(
             side="left", padx=(10, 0))
         tk.Label(vtheme_row, text="(applies to future prepares)",
                  bg=C["panel"], fg=C["muted"], font=UF(8, "italic")).pack(side="left", padx=(8, 0))
@@ -178,25 +181,25 @@ class AboutTabMixin:
         self._update_check_btn = styled_button(
             ver_row, "Check for Updates",
             command=lambda: self.check_for_updates(manual=True),
-            small=True,
+            small=True, icon="arrow-repeat",
         )
         self._update_check_btn.pack(side="left", padx=(12, 0))
         self._about_update_now_btn = styled_button(
             ver_row, "Update Now…",
             command=self._on_update_banner_click,
-            success=True, small=True, bold=True,
+            success=True, small=True, bold=True, icon="arrow-up-circle",
         )
         self._about_update_status_lbl = tk.Label(
             upd_card, text="", bg=C["panel"], fg=C["success"], font=UF(9, "bold"), anchor="w",
         )
-        diag_btn = styled_button(ver_row, "Copy diagnostics", self._on_copy_diagnostics, small=True)
+        diag_btn = styled_button(ver_row, "Copy diagnostics", self._on_copy_diagnostics, small=True, icon="copy")
         diag_btn.pack(side="left", padx=(8, 0))
         add_tooltip(diag_btn, "Copy version, system and selected-drive details (and the last log) to the "
                               "clipboard for a bug report.")
         if hasattr(self, "open_diagnostics_dialog"):
-            styled_button(ver_row, "Diagnostics Explorer…", self.open_diagnostics_dialog, small=True).pack(side="left", padx=(8, 0))
+            styled_button(ver_row, "Diagnostics Explorer…", self.open_diagnostics_dialog, small=True, icon="activity").pack(side="left", padx=(8, 0))
         if hasattr(self, "open_setup_wizard"):
-            styled_button(ver_row, "Setup Wizard…", self.open_setup_wizard, small=True).pack(side="left", padx=(8, 0))
+            styled_button(ver_row, "Setup Wizard…", self.open_setup_wizard, small=True, icon="magic").pack(side="left", padx=(8, 0))
         self._check_updates_var = BooleanVar(value=bool(_SETTINGS.get("check_updates_at_startup", True)))
         self._check_updates_var.trace_add(
             "write", lambda *_a: save_settings(check_updates_at_startup=bool(self._check_updates_var.get())))
@@ -234,9 +237,10 @@ class AboutTabMixin:
         win.title(title)
         win.configure(bg=C["bg"])
         win.geometry(f"{scaled_window(700)}x{scaled_window(520)}")
-        frame = tk.Frame(win, bg=C["panel"], highlightthickness=1,
-                         highlightbackground=C["border"])
-        frame.pack(fill="both", expand=True, padx=14, pady=(14, 10))
+        frame_card = RoundedCard(win, bg=C["panel"], border=C["border"],
+                                 outer_bg=C["bg"], radius=scaled(10), pad=4)
+        frame_card.pack(fill="both", expand=True, padx=14, pady=(14, 10))
+        frame = frame_card.body
         sb = styled_scrollbar(frame)
         sb.pack(side="right", fill="y")
         txt = tk.Text(frame, wrap="word", bg=C["panel"], fg=C["text"], font=MF(9),
@@ -245,7 +249,7 @@ class AboutTabMixin:
         txt.configure(state="disabled")
         txt.pack(side="left", fill="both", expand=True)
         sb.configure(command=txt.yview)
-        styled_button(win, "Close", win.destroy).pack(pady=(0, 12))
+        styled_button(win, "Close", win.destroy, icon="x-circle").pack(pady=(0, 12))
         win.transient(self)
 
     def _open_custom_theme_dialog(self):

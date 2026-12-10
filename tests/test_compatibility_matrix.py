@@ -82,50 +82,51 @@ class TestUxDashboardDiagnosticsAndWizard(unittest.TestCase):
         with mock.patch.dict(os.environ, {"YUMI_TEST_NO_WIZARD": "1"}), \
              mock.patch("yumi.ui.main_window.list_drives", return_value=[]):
             app = yumi.ui.main_window.YumiApp()
-            app.withdraw()
-            app.update_idletasks()
+            try:
+                app.withdraw()
+                app.update_idletasks()
 
-            # Verify Drive Dashboard fields + Progress Stage pill + Tools Dry Run toggle
-            for field_name in ("model", "bus", "label", "filesystem", "size", "protection", "status"):
-                self.assertTrue(hasattr(app, f"drive_{field_name}_var"))
-            self.assertTrue(hasattr(app, "_prog_stage_lbl"))
-            self.assertTrue(hasattr(app, "_prog_verify_lbl"))
-            self.assertTrue(hasattr(app, "tools_dry_run_var"))
-            self.assertFalse(app.tools_dry_run_var.get())
+                # Verify Drive Dashboard fields + Progress Stage pill + Tools Dry Run toggle
+                for field_name in ("model", "bus", "label", "filesystem", "size", "protection", "status"):
+                    self.assertTrue(hasattr(app, f"drive_{field_name}_var"))
+                self.assertTrue(hasattr(app, "_prog_stage_lbl"))
+                self.assertTrue(hasattr(app, "_prog_verify_lbl"))
+                self.assertTrue(hasattr(app, "tools_dry_run_var"))
+                self.assertFalse(app.tools_dry_run_var.get())
 
-            # Long progress label + timer + Cancel must never overlap Copy log / Diagnostics
-            app.deiconify()
-            app.geometry("820x640")
-            app._prog_title_lbl.configure(text="Cloning drive…")
-            app._prog_stage_lbl.configure(text="EXECUTING")
-            app._prog_pct_val = 8
-            app._prog_cancel_btn.pack(side="right", padx=(6, 0))
-            app._prog_timer_lbl.configure(text="14:58")
-            app._prog_timer_lbl.pack(side="right", padx=(0, 6))
-            app._set_prog_pct_text("8%  Cloning ... 2400/29996 MB (3 MB/s), 2h 49m left")
-            app.update_idletasks()
-            app.update()
-            pct_right = app._prog_pct_lbl.winfo_rootx() + app._prog_pct_lbl.winfo_width()
-            for right_w in (app._prog_timer_lbl, app._prog_cancel_btn, app._prog_copy_btn, app._prog_diag_btn):
-                self.assertGreater(right_w.winfo_width(), 10)
-                self.assertLessEqual(pct_right, right_w.winfo_rootx())
-            app.withdraw()
+                # Long progress label + timer + Cancel must never overlap Copy log / Diagnostics
+                app.deiconify()
+                app.geometry("820x640")
+                app._prog_title_lbl.configure(text="Cloning drive…")
+                app._prog_stage_lbl.configure(text="EXECUTING")
+                app._prog_pct_val = 8
+                app._prog_cancel_btn.pack(side="right", padx=(6, 0))
+                app._prog_timer_lbl.configure(text="14:58")
+                app._prog_timer_lbl.pack(side="right", padx=(0, 6))
+                app._set_prog_pct_text("8%  Cloning ... 2400/29996 MB (3 MB/s), 2h 49m left")
+                app.update_idletasks()
+                app.update()
+                pct_right = app._prog_pct_lbl.winfo_rootx() + app._prog_pct_lbl.winfo_width()
+                for right_w in (app._prog_timer_lbl, app._prog_cancel_btn, app._prog_copy_btn, app._prog_diag_btn):
+                    self.assertGreater(right_w.winfo_width(), 10)
+                    self.assertLessEqual(pct_right, right_w.winfo_rootx())
+                app.withdraw()
 
-            # Instantiate Pinorama-style DiagnosticsDialog & FirstRunWizard cleanly
-            diag = yumi.ui.dialogs.DiagnosticsDialog(
-                app, ["Starting job...", "ERROR: Access denied", "Done."], drive=None
-            )
-            diag._set_mode("audit")
-            diag.update_idletasks()
-            diag.destroy()
+                # Instantiate Pinorama-style DiagnosticsDialog & FirstRunWizard cleanly
+                diag = yumi.ui.dialogs.DiagnosticsDialog(
+                    app, ["Starting job...", "ERROR: Access denied", "Done."], drive=None
+                )
+                diag._set_mode("audit")
+                diag.update_idletasks()
+                diag.destroy()
 
-            wiz = yumi.ui.dialogs.FirstRunWizard(app, current_fs="EXFAT")
-            wiz._next()
-            wiz._next()
-            wiz.update_idletasks()
-            wiz.destroy()
-
-            app.destroy()
+                wiz = yumi.ui.dialogs.FirstRunWizard(app, current_fs="EXFAT")
+                wiz._next()
+                wiz._next()
+                wiz.update_idletasks()
+                wiz.destroy()
+            finally:
+                app.destroy()
 
 
 if __name__ == "__main__":

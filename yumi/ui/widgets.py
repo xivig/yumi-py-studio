@@ -18,6 +18,8 @@ from yumi.config.paths import (
     UPDATE_DOWNLOAD_URL,
 )
 
+from yumi.ui.icons import bs_icon_rgba, draw_bs_icon, render_bs_icon
+
 class RoundedBadge(tk.Label):
     """Anti-aliased capsule pill badge supporting dynamic text/bg/border updates."""
 
@@ -288,7 +290,7 @@ def _configure_ttk_styles(root) -> None:
     root.option_add("*Font", _ui_font)
     style.configure(".", font=_ui_font, background=C["bg"], foreground=C["text"])
 
-    # Combobox
+    # Combobox (.form-select aesthetic)
     style.configure(
         "TCombobox",
         fieldbackground=C["entry_bg"],
@@ -298,9 +300,9 @@ def _configure_ttk_styles(root) -> None:
         lightcolor=C["border"],
         darkcolor=C["border"],
         selectbackground=C["accent_soft"],
-        selectforeground=C["text"],
+        selectforeground=C.get("accent_text", C["text"]),
         arrowcolor=C["muted"],
-        padding=(6, 4),
+        padding=(8, 5),
         relief="flat",
         font=_ui_font,
     )
@@ -308,7 +310,7 @@ def _configure_ttk_styles(root) -> None:
         "TCombobox",
         fieldbackground=[("readonly", C["entry_bg"]), ("disabled", C["panel"])],
         background=[("active", C["panel3"]), ("pressed", C["panel3"])],
-        bordercolor=[("focus", C["accent"]), ("active", C["border_hi"])],
+        bordercolor=[("focus", C.get("bs_primary", C["accent"])), ("active", C["border_hi"])],
         arrowcolor=[("active", C["text"]), ("focus", C["accent"])],
     )
     root.option_add("*TCombobox*Listbox.background", C["panel"])
@@ -384,13 +386,13 @@ def _configure_ttk_styles(root) -> None:
         darkcolor=C["panel"],
         borderwidth=0,
         relief="flat",
-        rowheight=scaled(34),
+        rowheight=scaled(36),
         font=UF(10),
     )
     style.map(
         "Distro.Treeview",
         background=[("selected", C["accent_soft"])],
-        foreground=[("selected", C.get("accent_hi", C["accent"]) if THEME == "dark" else C["accent"])],
+        foreground=[("selected", C.get("accent_text", C.get("accent_hi", C["accent"])))],
     )
 
 
@@ -606,12 +608,35 @@ def _tk_interp_root(master=None):
     return tk._default_root
 
 
+def bs_badge_colors(kind: str = "secondary") -> Tuple[str, str, str]:
+    """Return `(bg, fg, border)` following Bootstrap 5.3 subtle badge tokens."""
+    k = str(kind or "secondary").lower()
+    if k in ("primary", "accent"):
+        return C["accent_soft"], C.get("accent_text", C["accent"]), C.get("accent_border", C["border_hi"])
+    if k == "indigo":
+        return C.get("accent2_soft", C["accent_soft"]), C.get("accent2", C["accent"]), C.get("accent_border", C["border_hi"])
+    if k == "success":
+        return C["success_soft"], C.get("success_text", C["success"]), C.get("success_border", C["success"])
+    if k in ("warning", "warn"):
+        return C["warn_soft"], C.get("warn_text", C["warn"]), C.get("warn_border", C["warn"])
+    if k == "danger":
+        return C["danger_soft"], C.get("danger_text", C["danger"]), C.get("danger_border", C["danger"])
+    if k == "info":
+        return C.get("info_soft", C["accent_soft"]), C.get("info_text", C.get("info", C["accent"])), C.get("info_border", C["border_hi"])
+    return C["panel2"], C["muted"], C["border"]
+
+
 def _make_round_rect_img(w: int, h: int, radius: int, fill_hex: str,
                          border_hex: Optional[str] = None,
                          outer_bg_hex: Optional[str] = None,
-                         master=None):
+                         master=None,
+                         icon_name: Optional[str] = None,
+                         icon_color: Optional[str] = None,
+                         icon_px: int = 14,
+                         icon_pos: Optional[Tuple[int, int]] = None):
     """Render an anti-aliased rounded rectangle ImageTk.PhotoImage via PIL
-    supersampling. Returns None if Pillow is unavailable."""
+    supersampling, optionally compositing a crisp Bootstrap Icon inside.
+    Returns None if Pillow is unavailable."""
     if not _PIL_AVAILABLE or w < 4 or h < 4:
         return None
     root = _tk_interp_root(master)
@@ -625,7 +650,7 @@ def _make_round_rect_img(w: int, h: int, radius: int, fill_hex: str,
         except Exception:
             pass
     outer = outer_bg_hex or C["bg"]
-    key = (w, h, radius, fill_hex, border_hex, outer)
+    key = (w, h, radius, fill_hex, border_hex, outer, icon_name, icon_color, icon_px, icon_pos)
     cached = cache.get(key)
     if cached is not None:
         try:
@@ -633,7 +658,7 @@ def _make_round_rect_img(w: int, h: int, radius: int, fill_hex: str,
             return cached
         except tk.TclError:
             cache.pop(key, None)
-    if len(cache) > 400:
+    if len(cache) > 600:
         cache.clear()
     ss = 3
     sw, sh = w * ss, h * ss
@@ -660,18 +685,25 @@ def _make_round_rect_img(w: int, h: int, radius: int, fill_hex: str,
     else:
         draw.rounded_rectangle([0, 0, sw - 1, sh - 1], radius=sr, fill=fill_rgb)
     img = img.resize((w, h), Image.LANCZOS)
+    if icon_name:
+        ic_rgba = bs_icon_rgba(icon_name, max(10, int(icon_px)), icon_color or "#ffffff")
+        if ic_rgba is not None:
+            ix, iy = icon_pos if icon_pos is not None else ((w - ic_rgba.width) // 2, (h - ic_rgba.height) // 2)
+            base_rgba = img.convert("RGBA")
+            base_rgba.alpha_composite(ic_rgba, dest=(max(2, int(ix)), max(1, int(iy))))
+            img = base_rgba.convert("RGB")
     photo = ImageTk.PhotoImage(img, master=root)
     cache[key] = photo
     return photo
 
 
 class GradientStrip(tk.Canvas):
-    """Subtle smooth horizontal gradient accent bar (e.g. Electric Blue -> Indigo)."""
+    """Bootstrap 5 signature horizontal gradient accent bar (Primary -> Indigo)."""
 
     def __init__(self, parent, height: int = 3, color_a: Optional[str] = None,
                  color_b: Optional[str] = None, **kw):
-        c_a = color_a or C["accent"]
-        c_b = color_b or C.get("accent2", C["usb"])
+        c_a = color_a or C.get("bs_primary", C["accent"])
+        c_b = color_b or C.get("bs_indigo", C.get("accent2", C["usb"]))
         super().__init__(parent, height=max(1, height), bg=c_a, bd=0, highlightthickness=0, **kw)
         self._ca = _hex_to_rgb(c_a)
         self._cb = _hex_to_rgb(c_b)
@@ -910,53 +942,131 @@ class ToggleSwitch(tk.Frame):
             c.create_oval(kx, pad, kx + d, pad + d, fill=knob_color, outline="")
 
 
+def bs_alert(parent, title: str = "", text: str = "", kind: str = "info",
+             icon: Optional[str] = None, outer_bg: Optional[str] = None,
+             radius: Optional[int] = None):
+    """Bootstrap 5 `.alert` rounded banner card with subtle tinted surface,
+    matched subtle border, and crisp left Bootstrap Icon."""
+    fill_c, fg_c, brd_c = bs_badge_colors(kind)
+    card = RoundedCard(
+        parent, bg=fill_c, border=brd_c,
+        outer_bg=outer_bg or C["bg"],
+        radius=scaled(10) if radius is None else radius,
+        padx=scaled(12), pady=scaled(9), pad=3,
+    )
+    row = tk.Frame(card.body, bg=fill_c)
+    row.pack(fill="x")
+    default_icons = {
+        "info": "info-circle",
+        "primary": "info-circle",
+        "accent": "info-circle",
+        "success": "check-circle",
+        "warning": "exclamation-triangle",
+        "warn": "exclamation-triangle",
+        "danger": "x-circle",
+    }
+    ic_name = icon or default_icons.get(str(kind).lower(), "info-circle")
+    ic_cv = tk.Canvas(row, width=scaled(18), height=scaled(18), bg=fill_c, highlightthickness=0, bd=0)
+    ic_cv.pack(side="left", anchor="n", padx=(0, scaled(10)), pady=(scaled(2), 0))
+    draw_bs_icon(ic_cv, ic_name, fg_c, size=scaled(18))
+
+    txt_box = tk.Frame(row, bg=fill_c)
+    txt_box.pack(side="left", fill="x", expand=True)
+    if title:
+        tk.Label(txt_box, text=title, bg=fill_c, fg=fg_c, font=UF(9, "bold"),
+                 anchor="w", justify="left").pack(fill="x")
+    if text:
+        body_lbl = tk.Label(txt_box, text=text, bg=fill_c, fg=C["text"],
+                            font=UF(9), anchor="w", justify="left", wraplength=scaled(520))
+        body_lbl.pack(fill="x", pady=(scaled(1) if title else 0, 0))
+        txt_box.bind("<Configure>", lambda _e, lbl=body_lbl, box=txt_box: lbl.configure(
+            wraplength=max(180, box.winfo_width() - 8)
+        ), add="+")
+    return card
+
+
 def styled_button(parent, text, command=None, accent=False, danger=False,
                   success=False, ghost=False, pill=False, small=False,
-                  bold=False, **kw):
-    """Create a smooth rounded Studio button with hover, disabled, and resize sync."""
-    if ghost:
-        bg = _blend_hex(C["panel"], C["panel2"], 0.65)
-        fg = C["accent"]
-        hover_bg = C["panel2"]
-        border_c = C.get("border", "#24314a")
-        hover_border = C["accent"]
-        dis_bg = C["panel"]
-        dis_border = C["border"]
-    elif success:
-        bg = C["success"]
-        fg = "#062116" if THEME == "dark" else "#ffffff"
-        hover_bg = _blend_hex(bg, "#ffffff", 0.14) if THEME == "dark" else _blend_hex(bg, "#000000", 0.12)
-        border_c = bg
-        hover_border = hover_bg
-        dis_bg = _blend_hex(C["panel2"], bg, 0.25)
-        dis_border = dis_bg
-    elif accent:
-        bg = C["accent"]
+                  bold=False, variant: Optional[str] = None,
+                  outline: bool = False, icon: Optional[str] = None, **kw):
+    """Create a smooth rounded Bootstrap 5 Studio button with semantic variants,
+    inline Bootstrap Icons (`bi-*`), hover states, disabled styling, and resize sync."""
+    v = str(variant or "").lower()
+    if not v:
+        if danger:
+            v = "danger"
+        elif success:
+            v = "success"
+        elif accent:
+            v = "primary"
+        elif ghost:
+            v = "outline-primary"
+        else:
+            v = "secondary"
+    if outline and not v.startswith("outline-"):
+        v = f"outline-{v}"
+
+    if v == "primary":
+        bg = C.get("bs_primary", "#0d6efd")
         fg = "#ffffff"
-        hover_bg = C.get("accent_hi", _blend_hex(bg, "#ffffff", 0.12))
-        border_c = bg
+        hover_bg = C.get("bs_primary_hover", "#0b5ed7")
+        border_c = C.get("bs_primary_border", bg)
+        hover_border = C.get("accent_hi", hover_bg)
+        dis_bg = _blend_hex(C["panel2"], bg, 0.25)
+        dis_border = dis_bg
+    elif v == "success":
+        bg = C.get("bs_success", "#198754")
+        fg = "#ffffff"
+        hover_bg = C.get("bs_success_hover", "#157347")
+        border_c = C.get("bs_success_border", bg)
         hover_border = hover_bg
         dis_bg = _blend_hex(C["panel2"], bg, 0.25)
         dis_border = dis_bg
-    elif danger:
-        bg = C["danger"]
-        fg = "#ffffff" if THEME == "light" else "#1f080a"
-        hover_bg = _blend_hex(bg, "#ffffff", 0.14) if THEME == "dark" else _blend_hex(bg, "#000000", 0.12)
+    elif v == "danger":
+        bg = C.get("bs_danger", "#dc3545")
+        fg = "#ffffff"
+        hover_bg = C.get("bs_danger_hover", "#bb2d3b")
+        border_c = C.get("bs_danger_border", bg)
+        hover_border = hover_bg
+        dis_bg = _blend_hex(C["panel2"], bg, 0.22)
+        dis_border = dis_bg
+    elif v == "warning":
+        bg = C.get("bs_warning", "#ffc107")
+        fg = "#000000"
+        hover_bg = C.get("bs_warning_hover", "#ffca2c")
         border_c = bg
         hover_border = hover_bg
         dis_bg = _blend_hex(C["panel2"], bg, 0.22)
         dis_border = dis_bg
-    else:
-        bg = C["panel2"]
+    elif v == "info":
+        bg = C.get("bs_info", "#0dcaf0")
+        fg = "#000000"
+        hover_bg = C.get("bs_info_hover", "#31d2f2")
+        border_c = bg
+        hover_border = hover_bg
+        dis_bg = _blend_hex(C["panel2"], bg, 0.22)
+        dis_border = dis_bg
+    elif v.startswith("outline-"):
+        sub_k = v.removeprefix("outline-")
+        sub_fill, sub_fg, sub_brd = bs_badge_colors(sub_k)
+        bg = sub_fill
+        fg = sub_fg
+        hover_bg = _blend_hex(sub_fill, C.get("bs_primary", C["accent"]), 0.22)
+        border_c = sub_brd
+        hover_border = C["accent"]
+        dis_bg = C["panel"]
+        dis_border = C["border"]
+    else:  # Bootstrap 5 secondary button
+        bg = C["panel2"] if THEME == "dark" else C["panel"]
         fg = C["text"]
-        hover_bg = C.get("panel3", C["border"])
-        border_c = C.get("border_hi", C["border"])
+        hover_bg = C["panel3"] if THEME == "dark" else C["panel2"]
+        border_c = C["border_hi"] if THEME == "dark" else C["border_hi"]
         hover_border = C["accent"]
         dis_bg = C["panel"]
         dis_border = C["border"]
 
     pad = (14, 6) if small else (18, 9)
-    weight = "bold" if (bold or accent or success or danger) else "normal"
+    weight = "bold" if (bold or v in ("primary", "success", "danger", "warning", "info")) else "normal"
     btn_font = UF(9 if small else 10, weight)
 
     try:
@@ -967,36 +1077,86 @@ def styled_button(parent, text, command=None, accent=False, danger=False,
         outer_bg = C["bg"]
 
     if _PIL_AVAILABLE:
-        def _measure_text(txt_val: str):
+        icon_px = scaled(13 if small else 15)
+        icon_gap = scaled(6)
+
+        def _layout_content(raw_txt: str, ic_name: Optional[str]):
+            txt_s = str(raw_txt or "")
             try:
                 import tkinter.font as _tkfont
                 fobj = _tkfont.Font(font=btn_font)
-                w_m = max(scaled(34 if small else 52), fobj.measure(str(txt_val or "")) + pad[0] * 2)
-                h_m = max(scaled(28 if small else 36), fobj.metrics("linespace") + pad[1] * 2)
-                return w_m, h_m
+                raw_w = fobj.measure(txt_s) if txt_s else 0
+                line_h = fobj.metrics("linespace")
+                sp_w = max(1.0, float(fobj.measure(" ") or 4))
             except Exception:
-                return (88, 28) if small else (126, 36)
+                raw_w = len(txt_s) * 7
+                line_h = 15
+                sp_w = 4.0
+
+            if ic_name and txt_s:
+                n_sp = max(2, int(round((icon_px + icon_gap) / sp_w)))
+                prefix = " " * n_sp
+                disp = prefix + txt_s
+                try:
+                    pref_w = _tkfont.Font(font=btn_font).measure(prefix)
+                    tot_span = _tkfont.Font(font=btn_font).measure(disp)
+                except Exception:
+                    pref_w = icon_px + icon_gap
+                    tot_span = pref_w + raw_w
+                w_m = max(scaled(38 if small else 56), int(tot_span) + pad[0] * 2)
+                h_m = max(scaled(28 if small else 36), max(line_h, icon_px) + pad[1] * 2)
+                return disp, w_m, h_m, int(tot_span), int(pref_w)
+            elif ic_name:
+                w_m = max(scaled(32 if small else 40), icon_px + pad[0] * 2)
+                h_m = max(scaled(28 if small else 36), max(line_h, icon_px) + pad[1] * 2)
+                return "", w_m, h_m, icon_px, 0
+            else:
+                w_m = max(scaled(34 if small else 52), raw_w + pad[0] * 2)
+                h_m = max(scaled(28 if small else 36), line_h + pad[1] * 2)
+                return txt_s, w_m, h_m, raw_w, 0
 
         def _pill_radius(rw: int, rh: int) -> int:
             max_r = max(5, min(rw, rh) // 2 - 1)
             if pill:
                 return max_r
-            return min(scaled(12), max_r)
+            return min(scaled(9 if small else 10), max_r)
 
-        def _build_pill_imgs(rw: int, rh: int, master_w):
+        def _build_pill_imgs(rw: int, rh: int, master_w, raw_txt: str, ic_name: Optional[str]):
             r = _pill_radius(rw, rh)
-            n_img = _make_round_rect_img(rw, rh, r, bg, border_c, outer_bg, master=master_w)
-            h_img = _make_round_rect_img(rw, rh, r, hover_bg, hover_border, outer_bg, master=master_w)
-            d_img = _make_round_rect_img(rw, rh, r, dis_bg, dis_border, outer_bg, master=master_w)
+            _, _, _, tot_span, pref_w = _layout_content(raw_txt, ic_name)
+            if ic_name:
+                if str(raw_txt or ""):
+                    # Position icon immediately left of raw_txt inside centered compound text
+                    start_x = (rw - tot_span) / 2.0
+                    ix = int(round(start_x + pref_w - icon_gap - icon_px))
+                else:
+                    ix = (rw - icon_px) // 2
+                iy = (rh - icon_px) // 2
+                ipos = (ix, iy)
+            else:
+                ipos = None
+            n_img = _make_round_rect_img(
+                rw, rh, r, bg, border_c, outer_bg, master=master_w,
+                icon_name=ic_name, icon_color=fg, icon_px=icon_px, icon_pos=ipos,
+            )
+            h_img = _make_round_rect_img(
+                rw, rh, r, hover_bg, hover_border, outer_bg, master=master_w,
+                icon_name=ic_name, icon_color=fg, icon_px=icon_px, icon_pos=ipos,
+            )
+            d_img = _make_round_rect_img(
+                rw, rh, r, dis_bg, dis_border, outer_bg, master=master_w,
+                icon_name=ic_name, icon_color=C["muted"], icon_px=icon_px, icon_pos=ipos,
+            )
             return [n_img, h_img, d_img]
 
-        init_w, init_h = _measure_text(text)
-        init_imgs = _build_pill_imgs(init_w, init_h, parent)
+        raw_init = str(text or "")
+        disp_init, init_w, init_h, _, _ = _layout_content(raw_init, icon)
+        init_imgs = _build_pill_imgs(init_w, init_h, parent, raw_init, icon)
         init_state = str(kw.get("state", "normal"))
         start_img = init_imgs[2] if init_state == "disabled" and init_imgs[2] is not None else init_imgs[0]
         btn = tk.Button(
             parent,
-            text=text,
+            text=disp_init,
             command=command,
             image=start_img if start_img is not None else "",
             compound="center",
@@ -1018,12 +1178,22 @@ def styled_button(parent, text, command=None, accent=False, danger=False,
         btn._init_pill_sz = (init_w, init_h)
         btn._last_pill_sz = (init_w, init_h)
         btn._pill_hovered = False
+        btn._raw_text = raw_init
+        btn._btn_icon = icon
 
         _orig_configure = btn.configure
+        _orig_cget = btn.cget
+
+        def _pill_cget(key):
+            if str(key) == "text":
+                return getattr(btn, "_raw_text", "")
+            return _orig_cget(key)
+
+        btn.cget = _pill_cget
 
         def _select_active_img():
             try:
-                st = str(btn.cget("state"))
+                st = str(_orig_cget("state"))
             except Exception:
                 st = "normal"
             imgs = btn._pill_imgs
@@ -1036,7 +1206,7 @@ def styled_button(parent, text, command=None, accent=False, danger=False,
         def _sync_pill(w: int, h: int):
             rw = max(btn._init_pill_sz[0], w - 2)
             rh = max(btn._init_pill_sz[1], h - 2)
-            imgs = _build_pill_imgs(rw, rh, btn)
+            imgs = _build_pill_imgs(rw, rh, btn, btn._raw_text, btn._btn_icon)
             if imgs[0] is not None and imgs[1] is not None:
                 btn._pill_imgs = imgs
                 img_sel = _select_active_img()
@@ -1051,7 +1221,19 @@ def styled_button(parent, text, command=None, accent=False, danger=False,
                 return _orig_configure(cnf)
             merged.update(kwargs)
 
-            res = _orig_configure(cnf, **kwargs) if (cnf is not None and kwargs) else _orig_configure(**merged)
+            icon_changed = "icon" in merged
+            if icon_changed:
+                btn._btn_icon = merged.pop("icon")
+            text_changed = "text" in merged
+            if text_changed:
+                btn._raw_text = str(merged["text"] or "")
+
+            if text_changed or icon_changed:
+                disp, mw, mh, _, _ = _layout_content(btn._raw_text, btn._btn_icon)
+                merged["text"] = disp
+                btn._init_pill_sz = (mw, mh)
+
+            res = _orig_configure(cnf, **kwargs) if (cnf is not None and kwargs and not text_changed and not icon_changed) else _orig_configure(**merged)
 
             if "state" in merged:
                 st = str(merged["state"])
@@ -1059,9 +1241,8 @@ def styled_button(parent, text, command=None, accent=False, danger=False,
                     btn._pill_hovered = False
                 _orig_configure(cursor="arrow" if st == "disabled" else "hand2")
 
-            if "text" in merged:
-                mw, mh = _measure_text(merged["text"])
-                btn._init_pill_sz = (mw, mh)
+            if text_changed or icon_changed:
+                mw, mh = btn._init_pill_sz
                 cur_w = max(mw, btn._last_pill_sz[0]) if btn.winfo_width() > mw + 4 else mw
                 cur_h = max(mh, btn._last_pill_sz[1]) if btn.winfo_height() > mh + 4 else mh
                 btn._last_pill_sz = (cur_w, cur_h)
@@ -1536,17 +1717,27 @@ class IconSpinnerButton(tk.Canvas):
             outer_bg = C["panel"]
         r = min(scaled(9), max(4, s // 2 - 2))
         brd = C.get("border_hi", C["border"])
-        img_n = _make_round_rect_img(s, s, r, C["panel2"], brd, outer_bg, master=self)
-        img_h = _make_round_rect_img(s, s, r, C.get("panel3", C["border"]), C["accent"], outer_bg, master=self)
+        bs_ic = "arrow-repeat" if self._icon in ("↺", "⟳", "refresh", "arrow-repeat") else None
+        ic_sz = max(12, int(s * 0.54))
+        img_n = _make_round_rect_img(
+            s, s, r, C["panel2"], brd, outer_bg, master=self,
+            icon_name=bs_ic, icon_color=C["text"], icon_px=ic_sz,
+        )
+        img_h = _make_round_rect_img(
+            s, s, r, C.get("panel3", C["border"]), C["accent"], outer_bg, master=self,
+            icon_name=bs_ic, icon_color=C.get("accent_text", C["accent"]), icon_px=ic_sz,
+        )
         if img_n is not None and img_h is not None:
             self._idle_imgs = [img_n, img_h]
             self._image_id = self.create_image(0, 0, anchor="nw", image=img_n)
             self._bg_id = None
+            if bs_ic is None:
+                self.create_text(s / 2, s / 2, text=self._icon, fill=C["text"], font=UF(10))
         else:
             self._bg_id = self._round_rect(1, 1, s - 1, s - 1, 7,
                                             fill=C["panel2"], outline=brd)
-        self.create_text(s / 2, s / 2, text=self._icon, fill=C["text"],
-                          font=UF(10))
+            self.create_text(s / 2, s / 2, text=self._icon, fill=C["text"],
+                              font=UF(10))
 
     def _on_click(self, _event=None):
         if self._spinning:
@@ -1632,6 +1823,11 @@ __all__ = [
     "_hex_to_rgb",
     "_blend_hex",
     "_make_breath_frames",
+    "bs_badge_colors",
+    "bs_alert",
+    "bs_icon_rgba",
+    "render_bs_icon",
+    "draw_bs_icon",
     "Spinner",
     "IconSpinnerButton",
 ]

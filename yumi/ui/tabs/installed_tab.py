@@ -35,7 +35,7 @@ class InstalledTabMixin:
                  font=UF(13, "bold")).pack(anchor="w")
         tk.Label(hdr_txt, text="Manage, test boot in QEMU, or remove images on the selected drive.",
                  bg=C["bg"], fg=C["muted"], font=UF(9)).pack(anchor="w", pady=(1, 0))
-        styled_button(hdr, "↺ Refresh", self.refresh_installed, small=True).pack(side="right", anchor="n")
+        styled_button(hdr, "Refresh", self.refresh_installed, small=True, icon="arrow-repeat").pack(side="right", anchor="n")
 
         tools = tk.Frame(f, bg=C["bg"])
         tools.pack(fill="x", padx=18, pady=(10, 0))
@@ -47,6 +47,10 @@ class InstalledTabMixin:
             outer_bg=C["bg"], radius=scaled(9), padx=4, pady=0, pad=1,
         )
         inst_search_card.pack(side="left")
+        inst_sc = tk.Canvas(inst_search_card.body, width=scaled(16), height=scaled(16),
+                            bg=C["entry_bg"], highlightthickness=0, bd=0)
+        inst_sc.pack(side="left", padx=(6, 4))
+        draw_bs_icon(inst_sc, "search", C["muted"], size=scaled(14))
         ent = tk.Entry(
             inst_search_card.body, textvariable=self.installed_search_var, width=22,
             bg=C["entry_bg"], fg=C["text"], insertbackground=C["text"],
@@ -140,11 +144,13 @@ class InstalledTabMixin:
         except Exception:
             ignored()
         def _empty_state(msg: str):
-            card = tk.Frame(self.installed_frame, bg=C["panel"],
-                            highlightthickness=1, highlightbackground=C["border"])
+            card = RoundedCard(
+                self.installed_frame, bg=C["panel"], border=C["border"],
+                outer_bg=C["bg"], radius=scaled(10), padx=scaled(16), pady=scaled(24),
+            )
             card.pack(fill="x", pady=(10, 0))
-            tk.Label(card, text=msg, bg=C["panel"], fg=C["muted"],
-                     font=UF(10), pady=28).pack(fill="x", padx=16)
+            tk.Label(card.body, text=msg, bg=C["panel"], fg=C["muted"],
+                     font=UF(10)).pack(fill="x")
 
         if not d:
             _empty_state("Select a drive on the left to see installed ISOs.")

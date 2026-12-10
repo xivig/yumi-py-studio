@@ -39,21 +39,23 @@ class ToolsTabMixin:
 
         _scroll_outer, canvas, inner, _sync_scroll = _make_scrollable_container(f, bg=C["bg"])
 
-        note_banner = tk.Frame(inner, bg=C["accent_soft"], highlightthickness=1,
-                               highlightbackground=C["border"])
+        note_banner = bs_alert(
+            inner,
+            title="Reserved space required",
+            text="Uses the drive selected in the sidebar. The drive must be prepared with YUMI first, "
+                 "with 'Reserve space (GB)' set to what the OS needs (the image's size plus about 20%).",
+            kind="info",
+            outer_bg=C["bg"],
+        )
         note_banner.pack(fill="x", padx=18, pady=(10, 6))
-        tk.Frame(note_banner, bg=C["accent"], width=3).pack(side="left", fill="y")
-        tk.Label(note_banner,
-                 text="Uses the drive selected in the sidebar. The drive must be prepared with YUMI first, "
-                      "with 'Reserve space (GB)' set to what the OS needs (the image's size plus about 20%).",
-                 bg=C["accent_soft"], fg=C["text"], font=UF(9), wraplength=540, justify="left",
-                 anchor="w").pack(fill="x", padx=12, pady=8)
 
         outer = tk.Frame(inner, bg=C["bg"])
         outer.pack(fill="both", expand=True, padx=18, pady=(4, 12))
 
-        inst_box = tk.Frame(outer, bg=C["panel"], highlightthickness=1, highlightbackground=C["border"])
-        inst_box.pack(fill="x", pady=(0, 10))
+        inst_outer = RoundedCard(outer, bg=C["panel"], border=C["border"],
+                                 outer_bg=C["bg"], radius=scaled(10), pad=4)
+        inst_outer.pack(fill="x", pady=(0, 10))
+        inst_box = inst_outer.body
         tk.Label(inst_box, text="Installed on the selected drive", bg=C["panel"], fg=C["text"],
                  font=UF(10, "bold")).pack(anchor="w", padx=14, pady=(10, 2))
         self._osimg_installed_lbl = tk.Label(inst_box, text="", bg=C["panel"], fg=C["text"], font=UF(9),
@@ -64,8 +66,10 @@ class ToolsTabMixin:
         self._osimg_installed_note.pack(anchor="w", padx=14, pady=(2, 10), fill="x")
         self._osimg_check_id = 0
 
-        osimg_box = tk.Frame(outer, bg=C["panel"], highlightthickness=1, highlightbackground=C["border"])
-        osimg_box.pack(fill="x", pady=(0, 10))
+        osimg_outer = RoundedCard(outer, bg=C["panel"], border=C["border"],
+                                  outer_bg=C["bg"], radius=scaled(10), pad=4)
+        osimg_outer.pack(fill="x", pady=(0, 10))
+        osimg_box = osimg_outer.body
         tk.Label(osimg_box, text="Install OS image (PendriveLinux) \u2192 YUMI drive", bg=C["panel"],
                  fg=C["text"], font=UF(10, "bold")).pack(anchor="w", padx=14, pady=(10, 2))
         osimg_text = ("Copies the system out of a PendriveLinux .img (or .img.zst/.xz/.gz) into a partition "
@@ -83,20 +87,22 @@ class ToolsTabMixin:
         osimg_btn_row = tk.Frame(osimg_box, bg=C["panel"])
         osimg_btn_row.pack(anchor="w", fill="x", padx=14, pady=(10, 12))
         self._lockable(styled_button(osimg_btn_row, "Install OS Image to Selected Drive\u2026",
-                                     self.on_install_os_image_click, accent=True)).pack(side="left")
+                                     self.on_install_os_image_click, accent=True, icon="hdd-stack")).pack(side="left")
         tk.Label(osimg_btn_row, text="Don't have the image?", bg=C["panel"], fg=C["muted"],
                  font=UF(9)).pack(side="left", padx=(14, 0))
         get_os = styled_button(
             osimg_btn_row, "Download PendriveLinux OS",
             lambda: _open_url(PENDRIVELINUX_OS_URL),
-            ghost=True, small=True,
+            ghost=True, small=True, icon="download",
         )
         get_os.pack(side="left", padx=(8, 0))
         add_tooltip(get_os, "Opens pendrivelinux.com/os. Download pendrivelinux-os.img.xz and "
                             "pick it here as it is - no need to unpack it.")
 
-        boot_box = tk.Frame(outer, bg=C["panel"], highlightthickness=1, highlightbackground=C["border"])
-        boot_box.pack(fill="x", pady=(0, 10))
+        boot_outer = RoundedCard(outer, bg=C["panel"], border=C["border"],
+                                 outer_bg=C["bg"], radius=scaled(10), pad=4)
+        boot_outer.pack(fill="x", pady=(0, 10))
+        boot_box = boot_outer.body
         tk.Label(boot_box, text="At boot, open first: YUMI menu or OS menu", bg=C["panel"], fg=C["text"],
                  font=UF(10, "bold")).pack(anchor="w", padx=14, pady=(10, 2))
         tk.Label(boot_box,
@@ -126,8 +132,8 @@ class ToolsTabMixin:
         self._boot_first_status.pack(anchor="w", padx=14, pady=(6, 0), fill="x")
         brow = tk.Frame(boot_box, bg=C["panel"])
         brow.pack(anchor="w", padx=14, pady=(8, 12))
-        self._lockable(styled_button(brow, "Apply to Selected Drive", self.on_boot_first_apply, accent=True)).pack(side="left")
-        styled_button(brow, "Read from Drive", self._boot_toggle_refresh).pack(side="left", padx=(8, 0))
+        self._lockable(styled_button(brow, "Apply to Selected Drive", self.on_boot_first_apply, accent=True, icon="check-circle")).pack(side="left")
+        styled_button(brow, "Read from Drive", self._boot_toggle_refresh, icon="arrow-repeat").pack(side="left", padx=(8, 0))
 
     def _build_backup_panel(self):
         f = self.panels["backup"]
@@ -197,7 +203,7 @@ class ToolsTabMixin:
         tile_grid.columnconfigure(1, weight=1, uniform="hubtile")
 
         def make_tile(r: int, c: int, title: str, sub: str, badge: str, tone: str, cmd,
-                      btn_text: Optional[str] = None):
+                      btn_text: Optional[str] = None, icon: Optional[str] = None):
             tf_outer = RoundedCard(tile_grid, bg=C["panel2"], border=C["border"],
                                    outer_bg=C["panel"], radius=scaled(9), pad=4, cursor="hand2")
             tf_outer.grid(row=r, column=c, sticky="nsew", padx=4, pady=4)
@@ -207,25 +213,28 @@ class ToolsTabMixin:
             th.pack(fill="x")
             tk.Label(th, text=title, bg=C["panel2"], fg=C["text"],
                      font=UF(9, "bold"), anchor="w").pack(side="left")
-            t_fg = C.get(tone, tone)
-            tk.Label(th, text=badge, bg=C.get(f"{tone}_soft", C["panel"]), fg=t_fg,
-                     font=UF(7, "bold"), padx=5, pady=1).pack(side="right")
+            b_bg, b_fg, b_brd = bs_badge_colors(tone)
+            RoundedBadge(
+                th, text=badge, bg=b_bg, fg=b_fg, border=b_brd,
+                outer_bg=C["panel2"], font=UF(7, "bold"), padx=7, pady=1,
+            ).pack(side="right")
             tk.Label(tf_in, text=sub, bg=C["panel2"], fg=C["muted"], font=UF(8),
                      wraplength=240, justify="left", anchor="w").pack(fill="x", pady=(3, 6))
             btn_lbl = btn_text if btn_text is not None else (title.split()[0] + "…")
             btn = styled_button(tf_in, btn_lbl, cmd,
-                                accent=(tone == "success"), danger=(tone == "danger"), small=True)
+                                accent=(tone == "success"), danger=(tone == "danger"), small=True, icon=icon)
             btn.pack(anchor="w")
             self._lockable(btn)
 
         make_tile(0, 0, "Backup drive", "Save full raw .img copy with SHA-256 verify",
-                  "SAFE", "success", self.on_backup_click, btn_text="Backup")
+                  "SAFE", "success", self.on_backup_click, btn_text="Backup", icon="download")
         make_tile(0, 1, "Restore / Write", "Restore saved backup or flash .iso/.img to USB",
-                  "ERASES DISK", "danger", self.on_write_image_click)
+                  "ERASES DISK", "danger", self.on_write_image_click, icon="upload")
         make_tile(1, 0, "Clone drive", "Duplicate selected drive directly onto second disk",
-                  "ERASES OTHER", "danger", self.on_clone_click)
+                  "ERASES OTHER", "danger", self.on_clone_click, icon="copy")
         make_tile(1, 1, "Diagnostics & Recovery", "Search logs, error recovery hints & audit history",
-                  "REPORTS", "accent", getattr(self, "open_diagnostics_dialog", self._refresh_tools_audit_history))
+                  "REPORTS", "accent", getattr(self, "open_diagnostics_dialog", self._refresh_tools_audit_history),
+                  icon="activity")
 
         def make_card(title, tag_text, tag_tone, desc):
             box_outer = RoundedCard(outer, bg=C["panel"], border=C["border"],
@@ -271,7 +280,7 @@ class ToolsTabMixin:
         make_check(save_box, "Check the saved file afterwards (verifies files or full image)",
                    self.verify_backup_var)
         self._lockable(styled_button(save_box, "Save Copy…", self.on_backup_click,
-                      accent=True)).pack(anchor="w", padx=14, pady=(10, 12))
+                      accent=True, icon="download")).pack(anchor="w", padx=14, pady=(10, 12))
 
         # ── 2. Write an image ──────────────────────────────────────────────────
         write_box = make_card(
@@ -294,7 +303,7 @@ class ToolsTabMixin:
             make_check(write_box,
                        "Give the drive a new disk ID afterwards (only when restoring a copy "
                        "while the original drive is still plugged in)", self.new_disk_id_var)
-        self._lockable(styled_button(write_box, "Choose Image…", self.on_write_image_click)).pack(
+        self._lockable(styled_button(write_box, "Choose Image…", self.on_write_image_click, icon="upload")).pack(
             anchor="w", padx=14, pady=(10, 12))
 
         # ── 3. Clone ───────────────────────────────────────────────────────────
@@ -306,7 +315,7 @@ class ToolsTabMixin:
                    self.fast_clone_var)
         make_check(clone_box, "Check the copy afterwards (verifies files or full sectors)",
                    self.verify_clone_var)
-        self._lockable(styled_button(clone_box, "Choose Other Drive…", self.on_clone_click)).pack(
+        self._lockable(styled_button(clone_box, "Choose Other Drive…", self.on_clone_click, icon="copy")).pack(
             anchor="w", padx=14, pady=(10, 12))
 
         # ── Wipe & Format ──────────────────────────────────────────────────────
@@ -317,7 +326,7 @@ class ToolsTabMixin:
             "(no YUMI). Use it when a drive is corrupted or won't prepare, or you want a "
             "clean start. Not needed for normal use - Prepare Drive already sets up a "
             "drive for YUMI.")
-        self.wipe_btn = styled_button(wipe_box, "Wipe & Format", self.on_wipe_click, danger=True)
+        self.wipe_btn = styled_button(wipe_box, "Wipe & Format", self.on_wipe_click, danger=True, icon="trash")
         self.wipe_btn.pack(anchor="w", padx=14, pady=(10, 12))
         self._wipe_btn_tip = add_tooltip(self.wipe_btn, "")
         self._refresh_wipe_btn_state()
@@ -332,9 +341,9 @@ class ToolsTabMixin:
         self._hist_list_lbl.pack(fill="x", padx=14, pady=(6, 8))
         hbtn_row = tk.Frame(hist_box, bg=C["panel"])
         hbtn_row.pack(fill="x", padx=14, pady=(0, 12))
-        styled_button(hbtn_row, "Refresh History", self._refresh_tools_audit_history, small=True).pack(side="left")
+        styled_button(hbtn_row, "Refresh History", self._refresh_tools_audit_history, small=True, icon="arrow-repeat").pack(side="left")
         if hasattr(self, "open_diagnostics_dialog"):
-            styled_button(hbtn_row, "Open Diagnostics Explorer…", self.open_diagnostics_dialog, small=True, accent=True).pack(side="left", padx=(8, 0))
+            styled_button(hbtn_row, "Open Diagnostics Explorer…", self.open_diagnostics_dialog, small=True, accent=True, icon="activity").pack(side="left", padx=(8, 0))
         self._refresh_tools_audit_history()
 
         self._update_drive_tools_banner(self.selected_drive)

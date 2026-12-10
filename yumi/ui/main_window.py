@@ -129,7 +129,7 @@ class YumiApp(
         try:
             icon_path = BASE_DIR / "yumi_icon.png"
             if icon_path.exists():
-                self._icon_image = PhotoImage(file=str(icon_path))
+                self._icon_image = PhotoImage(file=str(icon_path), master=self)
                 if not IS_WINDOWS:
                     self.iconphoto(True, self._icon_image)
                 # Scale down for header: 64px / 2 = 32px fits the 36px slot
@@ -343,8 +343,8 @@ class YumiApp(
             return {}
 
     def _build_ui(self):
-        # Signature electric-blue -> indigo gradient accent rule across the window chrome.
-        GradientStrip(self, height=3).pack(fill="x")
+        # Signature Bootstrap 5 Primary -> Indigo gradient accent rule across window chrome.
+        GradientStrip(self, height=4).pack(fill="x")
 
         # No fixed height on purpose: the header sizes itself to its content,
         # so the nav buttons aren't clipped when UI Scale makes fonts bigger.
@@ -357,13 +357,9 @@ class YumiApp(
         if self._icon_thumb:
             logo_icon = tk.Label(logo_frame, image=self._icon_thumb, bg=C["panel"], cursor="hand2")
         else:
-            disk_img = self._emoji_imgs.get("💾") if IS_LINUX else None
-            if disk_img:
-                logo_icon = tk.Label(logo_frame, image=disk_img, bg=C["panel"], cursor="hand2")
-                logo_icon.image = disk_img
-            else:
-                logo_icon = tk.Label(logo_frame, text="💾" if IS_WINDOWS else "■",
-                                     bg=C["panel"], font=_uf(18), cursor="hand2")
+            logo_icon = tk.Canvas(logo_frame, width=scaled(28), height=scaled(28),
+                                  bg=C["panel"], highlightthickness=0, bd=0, cursor="hand2")
+            draw_bs_icon(logo_icon, "usb-plug", C.get("bs_primary", C["accent"]), size=scaled(26))
         logo_icon.pack(side="left", padx=(0, 10))
         brand_txt = tk.Frame(logo_frame, bg=C["panel"], cursor="hand2")
         brand_txt.pack(side="left")
@@ -372,13 +368,11 @@ class YumiApp(
         title_lbl = tk.Label(brand_top, text="YUMI", bg=C["panel"], fg=C["yumi"],
                               font=UF(16, "bold"), cursor="hand2")
         title_lbl.pack(side="left")
+        v_bg, v_fg, v_brd = bs_badge_colors("primary")
         version_lbl = RoundedBadge(
             brand_top, text=f"v{APP_VERSION}",
-            bg=C["accent_soft"],
-            fg=C.get("accent_hi", C["accent"]) if THEME == "dark" else C["accent"],
-            border=C.get("border_hi", C["border"]),
-            outer_bg=C["panel"],
-            font=UF(7, "bold"),
+            bg=v_bg, fg=v_fg, border=v_brd,
+            outer_bg=C["panel"], font=UF(7, "bold"),
             padx=8, pady=2, cursor="hand2",
         )
         version_lbl.pack(side="left", padx=(8, 0))
@@ -389,30 +383,31 @@ class YumiApp(
             w.bind("<Button-1>", go_home)
         add_tooltip(title_lbl, "Visit the YUMI project page")
 
-        # Right toolbar in header: utility pills + single Dark/Light mode toggle button
+        # Right toolbar in header: Bootstrap 5 icon utility buttons + Dark/Light toggle
         right_hdr = tk.Frame(header, bg=C["panel"])
         right_hdr.pack(side="right", padx=(4, 16), pady=8, anchor="center")
 
         self.theme_btn = styled_button(
             right_hdr,
-            "☀  Light" if THEME == "dark" else "☾  Dark",
+            "Light" if THEME == "dark" else "Dark",
             self._toggle_theme,
             small=True,
+            icon=("sun" if THEME == "dark" else "moon-stars"),
         )
         self.theme_btn.pack(side="right", padx=(6, 0))
-        add_tooltip(self.theme_btn, "Toggle between Dark and Light appearance")
+        add_tooltip(self.theme_btn, "Toggle between Bootstrap Dark and Light themes")
 
         styled_button(
-            right_hdr, "Diagnostics", self.open_diagnostics_dialog, small=True,
+            right_hdr, "Diagnostics", self.open_diagnostics_dialog, small=True, icon="activity",
         ).pack(side="right", padx=(6, 0))
         styled_button(
-            right_hdr, "Setup Wizard", self.open_setup_wizard, small=True,
+            right_hdr, "Setup Wizard", self.open_setup_wizard, small=True, icon="magic",
         ).pack(side="right")
 
         self._latest_release_info = None
         self._update_banner_btn = styled_button(
-            right_hdr, "⬆ Update", self._on_update_banner_click,
-            success=True, small=True, bold=True,
+            right_hdr, "Update", self._on_update_banner_click,
+            success=True, small=True, bold=True, icon="arrow-up-circle",
         )
         add_tooltip(self._update_banner_btn, "A new verified YUMI Py Studio release is available")
 
@@ -440,7 +435,7 @@ class YumiApp(
         self._sidebar_rail = tk.Frame(body, bg=C["panel"], width=self._sidebar_rail_w)
         self._sidebar_rail.pack_propagate(False)
         rail_btn = styled_button(
-            self._sidebar_rail, "›", self.toggle_sidebar, small=True, bold=True,
+            self._sidebar_rail, "", self.toggle_sidebar, small=True, bold=True, icon="chevron-right",
         )
         rail_btn.pack(fill="x", padx=4, pady=(12, 8))
         add_tooltip(rail_btn, "Expand target drive sidebar (Ctrl+B)")
@@ -506,9 +501,27 @@ class YumiApp(
                     "likely needs to be run again (or Wipe & Format) before "
                     "it's usable.")
 
-        self._prog_status_dot = tk.Label(title_row, text="●", bg=C["panel"], fg=C["muted"],
-                                         font=UF(8))
+        self._prog_status_dot = tk.Canvas(title_row, width=scaled(15), height=scaled(15),
+                                          bg=C["panel"], highlightthickness=0, bd=0)
         self._prog_status_dot.pack(side="left", padx=(0, 6))
+        draw_bs_icon(self._prog_status_dot, "activity", C["muted"], size=scaled(14))
+        _orig_dot_cfg = self._prog_status_dot.configure
+
+        def _dot_cfg(cnf=None, **kw):
+            if isinstance(cnf, dict):
+                kw = {**cnf, **kw}
+            fg_col = kw.pop("fg", kw.pop("foreground", None))
+            if fg_col is not None:
+                try:
+                    draw_bs_icon(self._prog_status_dot, "activity", fg_col, size=scaled(14))
+                except Exception:
+                    ignored()
+            if kw:
+                return _orig_dot_cfg(**kw)
+            return None
+
+        self._prog_status_dot.configure = _dot_cfg
+        self._prog_status_dot.config = _dot_cfg
         self._prog_title_lbl = tk.Label(title_row, text="Activity & Progress",
                                         bg=C["panel"], fg=C["text"],
                                         font=UF(9, "bold"))
@@ -638,18 +651,25 @@ class YumiApp(
         canvas.bind("<Leave>", _unbind_wheel)
 
         self._build_sidebar()
-        # Drive Protection footer pinned cleanly at the bottom of the sidebar.
+        # Bootstrap 5 subtle-success Drive Protection footer pinned cleanly at bottom of sidebar.
         prot_footer = tk.Frame(self.sidebar, bg=C["panel"])
         prot_footer.grid(row=1, column=0, columnspan=2, sticky="ew", padx=14, pady=(4, 12))
+        s_bg, s_fg, s_brd = bs_badge_colors("success")
         prot_card = RoundedCard(
-            prot_footer, bg=C["panel2"], border=_blend_hex(C["border"], C["success"], 0.35),
+            prot_footer, bg=s_bg, border=s_brd,
             outer_bg=C["panel"], radius=scaled(9), padx=10, pady=8,
         )
         prot_card.pack(fill="x")
-        tk.Label(prot_card.body, text="\u2713  Drive protection", bg=C["panel2"],
-                 fg=C["success"], font=UF(8, "bold"), anchor="w").pack(fill="x")
+        prot_hdr = tk.Frame(prot_card.body, bg=s_bg)
+        prot_hdr.pack(fill="x")
+        prot_ic = tk.Canvas(prot_hdr, width=scaled(14), height=scaled(14),
+                            bg=s_bg, highlightthickness=0, bd=0)
+        prot_ic.pack(side="left", padx=(0, 6))
+        draw_bs_icon(prot_ic, "shield-check", s_fg, size=scaled(14))
+        tk.Label(prot_hdr, text="Drive protection", bg=s_bg,
+                 fg=s_fg, font=UF(8, "bold"), anchor="w").pack(side="left")
         tk.Label(prot_card.body, text="Physical disk & lock safety enabled",
-                 bg=C["panel2"], fg=C["muted"], font=UF(7), anchor="w").pack(fill="x", pady=(1, 0))
+                 bg=s_bg, fg=C["muted"], font=UF(7), anchor="w").pack(fill="x", pady=(2, 0))
         self.update_idletasks()
         _apply_sidebar_scroll()
 
@@ -668,7 +688,7 @@ class YumiApp(
     def _build_sidebar(self):
         sb = self.sidebar_inner
 
-        # ── Workspace navigation rail (synced with switch_tab & _tabs_wanted) ──
+        # ── Bootstrap 5 .nav-pills Workspace rail ─────────────────────────────
         ws_sec = tk.Frame(sb, bg=C["panel"])
         ws_sec.pack(fill="x", padx=14, pady=(12, 4))
         ws_hdr = tk.Frame(ws_sec, bg=C["panel"])
@@ -676,40 +696,68 @@ class YumiApp(
         tk.Label(ws_hdr, text="WORKSPACE", bg=C["panel"], fg=C["muted"],
                  font=UF(7, "bold")).pack(side="left")
         collapse_btn = styled_button(
-            ws_hdr, "‹", self.toggle_sidebar, small=True, bold=True,
+            ws_hdr, "", self.toggle_sidebar, small=True, bold=True, icon="chevron-left",
         )
         collapse_btn.pack(side="right")
         add_tooltip(collapse_btn, "Collapse sidebar (Ctrl+B)")
 
         self._sb_nav_cards: Dict[str, dict] = {}
         self._sb_nav_order = [
-            ("dashboard", "grid", "Dashboard"),
-            ("create", "layers", "Create Multiboot"),
-            ("addqueue", "layers", "Add Multiple"),
-            ("autodl", "disc", "Auto Download"),
-            ("installed", "usb", "Installed"),
-            ("osimage", "drive", "OS Image"),
-            ("backup", "drive", "Backup & Restore"),
-            ("lanshare", "terminal", "LAN Share"),
-            ("about", "check", "Settings & About"),
+            ("dashboard", "grid-1x2", "Dashboard"),
+            ("create", "plus-circle", "Create Multiboot"),
+            ("addqueue", "collection", "Add Multiple"),
+            ("autodl", "cloud-arrow-down", "Auto Download"),
+            ("installed", "usb-drive", "Installed"),
+            ("osimage", "hdd-stack", "OS Image"),
+            ("backup", "hdd", "Backup & Restore"),
+            ("lanshare", "broadcast", "LAN Share"),
+            ("about", "sliders", "Settings & About"),
         ]
         for tab_id, glyph, title in self._sb_nav_order:
             nc = RoundedCard(
                 ws_sec, bg=C["panel"], border=C["panel"],
-                outer_bg=C["panel"], radius=scaled(8), padx=8, pady=5, pad=1,
+                outer_bg=C["panel"], radius=scaled(8), padx=10, pady=6, pad=1,
             )
             row_n = tk.Frame(nc.body, bg=C["panel"])
             row_n.pack(fill="x")
             ic_n = tk.Canvas(row_n, width=scaled(16), height=scaled(16),
                              bg=C["panel"], highlightthickness=0, bd=0)
-            ic_n.pack(side="left", padx=(0, 8))
-            _draw_lucide_glyph(ic_n, glyph, C["muted"], size=scaled(16))
+            ic_n.pack(side="left", padx=(0, 9))
+            draw_bs_icon(ic_n, glyph, C["muted"], size=scaled(16))
             lbl_n = tk.Label(row_n, text=title, bg=C["panel"], fg=C["muted"],
                              font=UF(8, "bold"), anchor="w")
             lbl_n.pack(side="left", fill="x", expand=True)
+
+            def _on_nav_enter(_e=None, t=tab_id):
+                if getattr(self, "current_tab", "") == t:
+                    return
+                meta = self._sb_nav_cards.get(t)
+                if not meta:
+                    return
+                hv_bg = C["panel2"]
+                meta["card"].set_colors(fill=hv_bg, border=C["border"])
+                meta["row"].configure(bg=hv_bg)
+                meta["icon"].configure(bg=hv_bg)
+                meta["lbl"].configure(bg=hv_bg, fg=C["text"])
+                draw_bs_icon(meta["icon"], meta["glyph"], C["text"], size=scaled(16))
+
+            def _on_nav_leave(_e=None, t=tab_id):
+                if getattr(self, "current_tab", "") == t:
+                    return
+                meta = self._sb_nav_cards.get(t)
+                if not meta:
+                    return
+                meta["card"].set_colors(fill=C["panel"], border=C["panel"])
+                meta["row"].configure(bg=C["panel"])
+                meta["icon"].configure(bg=C["panel"])
+                meta["lbl"].configure(bg=C["panel"], fg=C["muted"])
+                draw_bs_icon(meta["icon"], meta["glyph"], C["muted"], size=scaled(16))
+
             for w_ in (nc, nc.body, row_n, ic_n, lbl_n):
                 w_.configure(cursor="hand2")
                 w_.bind("<Button-1>", lambda _e, t=tab_id: self.switch_tab(t))
+                w_.bind("<Enter>", _on_nav_enter, add="+")
+                w_.bind("<Leave>", _on_nav_leave, add="+")
             self._sb_nav_cards[tab_id] = {
                 "card": nc, "row": row_n, "icon": ic_n, "lbl": lbl_n, "glyph": glyph,
             }
@@ -788,7 +836,7 @@ class YumiApp(
         prep_row = tk.Frame(prep, bg=C["panel"])
         prep_row.pack(fill="x")
         self.prep_chk = styled_button(prep_row, "Prepare Drive\u2026",
-                                      command=self.on_prepare_click, bold=True)
+                                      command=self.on_prepare_click, bold=True, icon="shield-check")
         self.prep_chk.pack(side="left", fill="x", expand=True)
 
         self.prep_chk_spinner = Spinner(prep_row, size=14, bg=C["panel"])
@@ -834,10 +882,10 @@ class YumiApp(
                                   fg=C["muted"], font=UF(9),
                                   wraplength=230, justify="left", anchor="w")
         self.iso_label.pack(fill="x", padx=9, pady=7)
-        self.browse_btn = styled_button(self.iso_sec, "Browse for ISO…", self.browse_iso, accent=True)
+        self.browse_btn = styled_button(self.iso_sec, "Browse for ISO…", self.browse_iso, accent=True, icon="folder2-open")
         self.browse_btn.pack(fill="x")
-        self.download_iso_btn = styled_button(self.iso_sec, "⬇ Download ISO…",
-                                               self.on_download_iso_click, accent=False)
+        self.download_iso_btn = styled_button(self.iso_sec, "Download ISO…",
+                                               self.on_download_iso_click, accent=False, icon="cloud-arrow-down")
         add_tooltip(self.download_iso_btn,
                     "Adds this distro to the download queue and starts it. You can keep picking "
                     "more distros while it downloads - progress shows below, and the Auto Download "
@@ -909,8 +957,8 @@ class YumiApp(
 
         # ── (3) Add to USB Drive - hidden until ISO is selected ───────────────
         self.install_sec = tk.Frame(sb, bg=C["panel"])
-        self.install_btn = styled_button(self.install_sec, "⚡  Add to USB Drive",
-                                         self.do_install, success=True)
+        self.install_btn = styled_button(self.install_sec, "Add to USB Drive",
+                                         self.do_install, success=True, icon="lightning-charge")
         self.install_btn.pack(fill="x", pady=(4, 12))
 
     def _tabs_wanted(self) -> Set[str]:
@@ -965,14 +1013,19 @@ class YumiApp(
                 continue
             meta = cards[t]
             is_act = (t == cur)
-            bg_c = C["accent_soft"] if is_act else C["panel"]
-            brd_c = _blend_hex(C["border"], C["accent"], 0.45) if is_act else C["panel"]
-            fg_c = C["accent_hi"] if (is_act and THEME == "dark") else (C["accent"] if is_act else C["muted"])
+            if is_act:
+                bg_c = C.get("bs_primary", C["accent"])
+                brd_c = C.get("bs_primary_border", bg_c)
+                fg_c = "#ffffff"
+            else:
+                bg_c = C["panel"]
+                brd_c = C["panel"]
+                fg_c = C["muted"]
             meta["card"].set_colors(fill=bg_c, border=brd_c)
             meta["row"].configure(bg=bg_c)
             meta["icon"].configure(bg=bg_c)
             meta["lbl"].configure(bg=bg_c, fg=fg_c)
-            _draw_lucide_glyph(meta["icon"], meta["glyph"], fg_c, size=scaled(16))
+            draw_bs_icon(meta["icon"], meta["glyph"], fg_c, size=scaled(16))
             meta["card"].pack(fill="x", pady=1)
 
     def _apply_osimage_tab_visibility(self, visible: bool):

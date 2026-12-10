@@ -154,8 +154,8 @@ class TestRefactoredArchitectureAndHeadlessTkSmoke(unittest.TestCase):
     def test_multi_scale_presets_and_theme_palettes(self):
         import yumi_engine.theme as theme_mod
         self.assertEqual(set(theme_mod.C_DARK.keys()), set(theme_mod.C_LIGHT.keys()))
-        self.assertEqual(theme_mod.C_DARK["bg"], "#10141E")
-        self.assertEqual(theme_mod.C_DARK["accent"], "#568CFF")
+        self.assertEqual(theme_mod.C_DARK["bg"], "#12161b")
+        self.assertEqual(theme_mod.C_DARK["accent"], "#3d8bfd")
         try:
             import tkinter as tk
             probe = tk.Tk()
@@ -370,7 +370,7 @@ class TestRefactoredArchitectureAndHeadlessTkSmoke(unittest.TestCase):
             bg_calls = []
 
             def _fake_bg(status_msg, work_fn, on_ready, on_error=None):
-                bg_calls.append(status_msg)
+                bg_calls.append((status_msg, work_fn))
 
             with mock.patch.object(app, "_run_bg_action", side_effect=_fake_bg), \
                  mock.patch.object(app, "_pick_destination_drive", return_value=dst_drv):
@@ -384,6 +384,16 @@ class TestRefactoredArchitectureAndHeadlessTkSmoke(unittest.TestCase):
 
             self.assertEqual(len(bg_calls), 4, f"Expected all 4 click handlers to use _run_bg_action, got {bg_calls}")
 
+            # Verify the Clone work closure executes cleanly without NameError on Windows
+            fake_ident = {"size_gb": 57.8, "model": "USB", "serial": "123", "bus_type": "USB"}
+            with mock.patch("yumi_engine.drives._windows_disk_identity_by_index", return_value=fake_ident), \
+                 mock.patch("yumi_engine.drives._target_protection_windows", return_value="ok"), \
+                 mock.patch("yumi.ui.tabs.tools_tab._windows_disk_total_bytes", return_value=62_000_000_000), \
+                 mock.patch("yumi.ui.tabs.tools_tab.detect_drive_systems", return_value=[]):
+                clone_probe = bg_calls[0][1]()
+            self.assertEqual(clone_probe["dst_device"], "6")
+            self.assertEqual(clone_probe["id_prot"], (fake_ident, "ok"))
+
             diag_threads = []
             diag = yumi.ui.dialogs.DiagnosticsDialog(app, ["line1"], drive=src_drv)
             with mock.patch("yumi.ui.dialogs.collect_diagnostics", side_effect=lambda *a, **kw: (diag_threads.append(threading.current_thread().name), "diag ok")[1]):
@@ -395,6 +405,37 @@ class TestRefactoredArchitectureAndHeadlessTkSmoke(unittest.TestCase):
             diag.destroy()
             self.assertTrue(diag_threads, "DiagnosticsDialog._copy_diag did not invoke collect_diagnostics")
             self.assertNotEqual(diag_threads[0], "MainThread", "collect_diagnostics must run off MainThread")
+        finally:
+            app.destroy()
+
+    def test_bootstrap5_theme_tokens_and_icons_render_cleanly(self):
+        import tkinter as tk
+        import yumi_engine.theme as theme
+        from yumi.ui import icons, widgets
+
+        self.assertEqual(theme.C_DARK["bs_primary"], "#0d6efd")
+        self.assertEqual(theme.C_LIGHT["bs_primary"], "#0d6efd")
+        self.assertEqual(theme.C_DARK["bs_indigo"], "#6610f2")
+        self.assertIn("Linux-ISOs", theme.CAT_BS_ICONS)
+
+        try:
+            app = yumi_gui.YumiApp()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk display unavailable: {exc}")
+        app.withdraw()
+        try:
+            for name in ("grid-1x2", "usb-plug", "magic", "activity", "sun", "moon-stars", "shield-check", "hdd-stack"):
+                photo = icons.render_bs_icon(name, 16, "#ffffff", master=app)
+                self.assertIsNotNone(photo, f"Failed to render Bootstrap Icon {name}")
+
+            btn = widgets.styled_button(app, "Clone", variant="primary", icon="copy")
+            self.assertEqual(btn.cget("text"), "Clone")
+            self.assertEqual(len(btn._pill_imgs), 3)
+            btn.configure(text="Clone Drive", icon="usb-plug")
+            self.assertEqual(btn.cget("text"), "Clone Drive")
+
+            alert = widgets.bs_alert(app, title="Bootstrap 5", text="Subtle alert body", kind="info")
+            self.assertIsNotNone(alert.body)
         finally:
             app.destroy()
 

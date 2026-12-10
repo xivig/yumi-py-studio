@@ -7,8 +7,8 @@ from yumi_engine.theme import *  # noqa: F401,F403
 from yumi_engine.jobs import AuditTrail
 from yumi.ui.widgets import (  # noqa: F401,F403
     GradientStrip, RoundedBadge, RoundedCard, RoundedProgressBar,
-    _attach_wheel_scroll, _blend_hex, add_tooltip, scaled, styled_button,
-    styled_scrollbar,
+    _attach_wheel_scroll, _blend_hex, add_tooltip, bs_badge_colors,
+    draw_bs_icon, scaled, styled_button, styled_scrollbar,
 )
 
 
@@ -38,55 +38,9 @@ def _classify_drive_bus(drv: dict) -> tuple[str, bool]:
 
 
 def _draw_lucide_glyph(canvas: tk.Canvas, kind: str, color: str, size: int = 20):
-    """Draw a crisp Lucide-style vector glyph onto a small transparent canvas."""
-    canvas.delete("all")
-    s = float(size)
-    p = s * 0.18
-    mid = s / 2.0
-    w = max(1.5, s / 12.0)
-
-    if kind == "grid":
-        g = s * 0.14
-        box = (s - 2 * p - g) / 2.0
-        for ry in (p, p + box + g):
-            for rx in (p, p + box + g):
-                canvas.create_rectangle(rx, ry, rx + box, ry + box, outline=color, width=w)
-    elif kind == "usb":
-        # Central trunk + prongs + circle/square nodes
-        canvas.create_line(mid, s - p, mid, p * 1.15, fill=color, width=w, capstyle="round")
-        canvas.create_line(mid - 2.5, p * 1.4, mid, p * 0.9, mid + 2.5, p * 1.4,
-                           fill=color, width=w, joinstyle="round", capstyle="round")
-        canvas.create_line(mid, s * 0.56, p * 1.25, s * 0.36, fill=color, width=w, capstyle="round")
-        canvas.create_line(mid, s * 0.66, s - p * 1.25, s * 0.44, fill=color, width=w, capstyle="round")
-        r = max(1.8, s * 0.08)
-        canvas.create_oval(mid - r, s - p - r, mid + r, s - p + r, outline=color, width=w)
-    elif kind == "disc":
-        canvas.create_oval(p, p, s - p, s - p, outline=color, width=w)
-        r_in = s * 0.14
-        canvas.create_oval(mid - r_in, mid - r_in, mid + r_in, mid + r_in, outline=color, width=w)
-    elif kind == "drive":
-        canvas.create_rectangle(p, s * 0.28, s - p, s * 0.76, outline=color, width=w)
-        canvas.create_line(p, s * 0.58, s - p, s * 0.58, fill=color, width=w)
-        r = max(1.2, s * 0.05)
-        canvas.create_oval(s - p * 1.8 - r, s * 0.67 - r, s - p * 1.8 + r, s * 0.67 + r,
-                           fill=color, outline="")
-    elif kind == "check":
-        canvas.create_oval(p, p, s - p, s - p, outline=color, width=w)
-        canvas.create_line(s * 0.34, s * 0.52, s * 0.46, s * 0.64, s * 0.68, s * 0.38,
-                           fill=color, width=w, capstyle="round", joinstyle="round")
-    elif kind == "layers":
-        canvas.create_polygon(mid, p, s - p, s * 0.38, mid, s * 0.56, p, s * 0.38,
-                              outline=color, fill="", width=w)
-        canvas.create_line(p, s * 0.54, mid, s * 0.72, s - p, s * 0.54,
-                           fill=color, width=w, joinstyle="round", capstyle="round")
-        canvas.create_line(p, s * 0.69, mid, s * 0.87, s - p, s * 0.69,
-                           fill=color, width=w, joinstyle="round", capstyle="round")
-    elif kind == "terminal":
-        canvas.create_rectangle(p, s * 0.22, s - p, s * 0.78, outline=color, width=w)
-        canvas.create_line(s * 0.30, s * 0.42, s * 0.44, s * 0.52, s * 0.30, s * 0.62,
-                           fill=color, width=w, capstyle="round", joinstyle="round")
-        canvas.create_line(s * 0.50, s * 0.62, s * 0.68, s * 0.62,
-                           fill=color, width=w, capstyle="round")
+    """Render a crisp Bootstrap Icon (`bi-*`) onto *canvas* (kept exported as
+    `_draw_lucide_glyph` for compatibility)."""
+    draw_bs_icon(canvas, kind, color, size=size)
 
 
 class DashboardTabMixin:
@@ -125,22 +79,22 @@ class DashboardTabMixin:
         tk.Label(hdr_left, text="Manage your multiboot workspace, drives, backups and live boot tests",
                  bg=C["bg"], fg=C["muted"], font=UF(9)).pack(anchor="w", pady=(2, 0))
 
+        st_bg, st_fg, st_brd = bs_badge_colors("success")
         self._dash_status_pill = RoundedBadge(
-            hdr, text="●  System ready", bg=_blend_hex(C["bg"], C["success"], 0.14),
-            fg=C["success"], border=_blend_hex(C["bg"], C["success"], 0.45),
-            outer_bg=C["bg"], font=UF(8, "bold"), padx=10, pady=4,
+            hdr, text="System ready", bg=st_bg, fg=st_fg, border=st_brd,
+            outer_bg=C["bg"], font=UF(8, "bold"), padx=11, pady=4,
         )
         self._dash_status_pill.pack(side="right", anchor="n")
 
-        # ── Hero Banner Card ─────────────────────────────────────────────────
-        hero_fill = _blend_hex(C["panel"], C["accent"], 0.16 if THEME == "dark" else 0.08)
-        hero_border = _blend_hex(C["border"], C["accent"], 0.45)
+        # ── Bootstrap 5 Hero Banner Card ─────────────────────────────────────
+        hero_fill = _blend_hex(C["panel"], C.get("bs_primary", C["accent"]), 0.14 if THEME == "dark" else 0.06)
+        hero_border = C.get("accent_border", _blend_hex(C["border"], C["accent"], 0.45))
         hero_card = RoundedCard(
             inner, bg=hero_fill, border=hero_border,
             outer_bg=C["bg"], radius=scaled(12), padx=0, pady=0,
         )
         hero_card.pack(fill="x", padx=pad_x, pady=(0, scaled(12)))
-        GradientStrip(hero_card.body, height=3).pack(fill="x")
+        GradientStrip(hero_card.body, height=4).pack(fill="x")
 
         hero_row = tk.Frame(hero_card.body, bg=hero_fill)
         hero_row.pack(fill="x", padx=scaled(18), pady=scaled(16))
@@ -148,11 +102,11 @@ class DashboardTabMixin:
         hero_left = tk.Frame(hero_row, bg=hero_fill)
         hero_left.pack(side="left", fill="x", expand=True)
 
-        badge_bg = _blend_hex(hero_fill, C["accent"], 0.25)
+        p_bg, p_fg, p_brd = bs_badge_colors("primary")
         RoundedBadge(
-            hero_left, text="YOUR MULTIBOOT WORKSPACE",
-            bg=badge_bg, fg=C["accent"], border=hero_border,
-            outer_bg=hero_fill, font=UF(7, "bold"), padx=9, pady=3,
+            hero_left, text="MULTIBOOT STUDIO · BOOTSTRAP 5",
+            bg=p_bg, fg=p_fg, border=p_brd,
+            outer_bg=hero_fill, font=UF(7, "bold"), padx=10, pady=3,
         ).pack(anchor="w")
         tk.Label(
             hero_left, text="One USB. Endless possibilities.",
@@ -166,15 +120,15 @@ class DashboardTabMixin:
         cta_row = tk.Frame(hero_left, bg=hero_fill)
         cta_row.pack(anchor="w")
         styled_button(
-            cta_row, "Create multiboot  \u2192",
-            lambda: self.switch_tab("create"), accent=True,
+            cta_row, "Create multiboot",
+            lambda: self.switch_tab("create"), accent=True, icon="arrow-right",
         ).pack(side="left")
         styled_button(
-            cta_row, "Diagnostics", self.open_diagnostics_dialog, small=True,
+            cta_row, "Diagnostics", self.open_diagnostics_dialog, small=True, icon="activity",
         ).pack(side="left", padx=(8, 0))
 
         # Right hero USB tile
-        tile_bg = _blend_hex(hero_fill, C["accent"], 0.24)
+        tile_bg = _blend_hex(hero_fill, C.get("bs_primary", C["accent"]), 0.22)
         tile_card = RoundedCard(
             hero_row, bg=tile_bg, border=hero_border,
             outer_bg=hero_fill, radius=scaled(12), padx=scaled(16), pady=scaled(16),
@@ -183,7 +137,7 @@ class DashboardTabMixin:
         usb_glyph = tk.Canvas(tile_card.body, width=scaled(42), height=scaled(42),
                               bg=tile_bg, highlightthickness=0, bd=0)
         usb_glyph.pack()
-        _draw_lucide_glyph(usb_glyph, "usb", C["accent"], size=scaled(42))
+        draw_bs_icon(usb_glyph, "usb-plug", C.get("accent_text", C["accent"]), size=scaled(42))
 
         # ── 2x2 KPI Metric Cards ─────────────────────────────────────────────
         kpi_grid = tk.Frame(inner, bg=C["bg"])
@@ -195,12 +149,12 @@ class DashboardTabMixin:
         self._dash_kpi_subs: Dict[str, tk.Label] = {}
 
         kpi_specs = [
-            ("drives", "Connected drives", "0", "Scanning removable USB targets", "usb", C["accent"], 0, 0),
-            ("isos", "ISO collection", str(len(DISTROS)), "Supported distributions & installers", "disc", C["accent2"], 0, 1),
-            ("capacity", "Total capacity", "—", "Combined detected drive space", "drive", C["success"], 1, 0),
-            ("last_op", "Last operation", "Ready", "No destructive actions run yet", "check", C["success"], 1, 1),
+            ("drives", "Connected drives", "0", "Scanning removable USB targets", "usb-drive", "primary", 0, 0),
+            ("isos", "ISO collection", str(len(DISTROS)), "Supported distributions & installers", "disc", "indigo", 0, 1),
+            ("capacity", "Total capacity", "—", "Combined detected drive space", "hdd-stack", "info", 1, 0),
+            ("last_op", "Last operation", "Ready", "No destructive actions run yet", "check-circle", "success", 1, 1),
         ]
-        for key, title, init_val, init_sub, icon_kind, icon_col, r, c in kpi_specs:
+        for key, title, init_val, init_sub, icon_kind, tone, r, c in kpi_specs:
             card = RoundedCard(
                 kpi_grid, bg=C["panel"], border=C["border"],
                 outer_bg=C["bg"], radius=scaled(10), padx=scaled(14), pady=scaled(11),
@@ -213,10 +167,16 @@ class DashboardTabMixin:
             top_r.pack(fill="x")
             tk.Label(top_r, text=title, bg=C["panel"], fg=C["muted"],
                      font=UF(9)).pack(side="left")
-            ic = tk.Canvas(top_r, width=scaled(20), height=scaled(20),
-                           bg=C["panel"], highlightthickness=0, bd=0)
-            ic.pack(side="right")
-            _draw_lucide_glyph(ic, icon_kind, icon_col, size=scaled(20))
+            t_bg, t_fg, t_brd = bs_badge_colors(tone)
+            ic_tile = RoundedCard(
+                top_r, bg=t_bg, border=t_brd, outer_bg=C["panel"],
+                radius=scaled(8), padx=scaled(6), pady=scaled(6), pad=2,
+            )
+            ic_tile.pack(side="right")
+            ic = tk.Canvas(ic_tile.body, width=scaled(16), height=scaled(16),
+                           bg=t_bg, highlightthickness=0, bd=0)
+            ic.pack()
+            draw_bs_icon(ic, icon_kind, t_fg, size=scaled(16))
 
             val_lbl = tk.Label(card.body, text=init_val, bg=C["panel"], fg=C["text"],
                                font=UF(15, "bold"), anchor="w")
@@ -239,10 +199,16 @@ class DashboardTabMixin:
 
         drv_top = tk.Frame(drv_card.body, bg=C["panel"])
         drv_top.pack(fill="x")
-        drv_ic = tk.Canvas(drv_top, width=scaled(22), height=scaled(22),
-                           bg=C["panel"], highlightthickness=0, bd=0)
-        drv_ic.pack(side="left", padx=(0, scaled(10)))
-        _draw_lucide_glyph(drv_ic, "usb", C["accent"], size=scaled(22))
+        d_bg, d_fg, d_brd = bs_badge_colors("primary")
+        drv_ic_box = RoundedCard(
+            drv_top, bg=d_bg, border=d_brd, outer_bg=C["panel"],
+            radius=scaled(8), padx=scaled(6), pady=scaled(6), pad=2,
+        )
+        drv_ic_box.pack(side="left", padx=(0, scaled(10)))
+        drv_ic = tk.Canvas(drv_ic_box.body, width=scaled(18), height=scaled(18),
+                           bg=d_bg, highlightthickness=0, bd=0)
+        drv_ic.pack()
+        draw_bs_icon(drv_ic, "usb-plug", d_fg, size=scaled(18))
 
         drv_titles = tk.Frame(drv_top, bg=C["panel"])
         drv_titles.pack(side="left", fill="x", expand=True)
@@ -265,7 +231,7 @@ class DashboardTabMixin:
 
         self._dash_drv_bar = RoundedProgressBar(
             drv_card.body, height=8, outer_bg=C["panel"],
-            track_color=C["bg"], fill_color=C["accent"],
+            track_color=C["bg"], fill_color=C.get("bs_primary", C["accent"]),
         )
         self._dash_drv_bar.pack(fill="x", pady=(scaled(12), scaled(6)))
 
@@ -281,7 +247,7 @@ class DashboardTabMixin:
         self._dash_drv_free.pack(side="right")
 
         self._dash_manage_btn = styled_button(
-            drv_card.body, "Manage drive", self._on_dashboard_manage_drive,
+            drv_card.body, "Manage drive", self._on_dashboard_manage_drive, icon="sliders",
         )
         self._dash_manage_btn.pack(fill="x")
 
@@ -295,16 +261,16 @@ class DashboardTabMixin:
         qa_grid.grid_columnconfigure(1, weight=1, uniform="qa")
 
         qa_specs = [
-            ("Add ISO", "Install single or multiple bootable ISOs", "disc",
+            ("Add ISO", "Install single or multiple bootable ISOs", "plus-circle", "primary",
              lambda: self.switch_tab("create"), 0, 0),
-            ("Create USB", "Prepare or update Ventoy bootloader on target drive", "layers",
+            ("Create USB", "Prepare or update Ventoy bootloader on target drive", "layers", "indigo",
              self._on_dashboard_prepare, 0, 1),
-            ("Backup drive", "Create verified drive backup, clone or raw write", "drive",
+            ("Backup drive", "Create verified drive backup, clone or raw write", "hdd", "success",
              lambda: self.switch_tab("backup"), 1, 0),
-            ("Test boot", "Launch selected USB drive in QEMU virtual machine", "terminal",
+            ("Test boot", "Launch selected USB drive in QEMU virtual machine", "pc-display", "info",
              self._on_dashboard_testboot, 1, 1),
         ]
-        for title, tip, icon_kind, cmd, r, c in qa_specs:
+        for title, tip, icon_kind, tone, cmd, r, c in qa_specs:
             qcard = RoundedCard(
                 qa_grid, bg=C["panel"], border=C["border"],
                 outer_bg=C["bg"], radius=scaled(10), padx=scaled(14), pady=scaled(12),
@@ -314,15 +280,21 @@ class DashboardTabMixin:
             qcard.grid(row=r, column=c, sticky="nsew", padx=pad_r, pady=pad_b)
             add_tooltip(qcard, tip)
 
-            qic = tk.Canvas(qcard.body, width=scaled(22), height=scaled(22),
-                            bg=C["panel"], highlightthickness=0, bd=0)
-            qic.pack(anchor="w")
-            _draw_lucide_glyph(qic, icon_kind, C["accent"], size=scaled(22))
+            q_bg, q_fg, q_brd = bs_badge_colors(tone)
+            qic_box = RoundedCard(
+                qcard.body, bg=q_bg, border=q_brd, outer_bg=C["panel"],
+                radius=scaled(8), padx=scaled(7), pady=scaled(7), pad=2,
+            )
+            qic_box.pack(anchor="w")
+            qic = tk.Canvas(qic_box.body, width=scaled(18), height=scaled(18),
+                            bg=q_bg, highlightthickness=0, bd=0)
+            qic.pack()
+            draw_bs_icon(qic, icon_kind, q_fg, size=scaled(18))
 
             qlbl = tk.Label(qcard.body, text=title, bg=C["panel"], fg=C["text"],
                             font=UF(10, "bold"), anchor="w")
             qlbl.pack(anchor="w", pady=(8, 2))
-            qopen = tk.Label(qcard.body, text="Open  \u2197", bg=C["panel"], fg=C["muted"],
+            qopen = tk.Label(qcard.body, text="Open  \u2192", bg=C["panel"], fg=C["muted"],
                              font=UF(8), anchor="w")
             qopen.pack(anchor="w")
 
@@ -332,7 +304,7 @@ class DashboardTabMixin:
                 widget.bind("<Enter>", lambda _e: card_ref.set_colors(border=C["accent"]))
                 widget.bind("<Leave>", lambda _e: card_ref.set_colors(border=C["border"]))
 
-            for w_ in (qcard, qcard.body, qic, qlbl, qopen):
+            for w_ in (qcard, qcard.body, qic_box, qic_box.body, qic, qlbl, qopen):
                 _bind_qa(w_)
 
         # Multi-drive selector strip (compact clickable cards for all connected drives)

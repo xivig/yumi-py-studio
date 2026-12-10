@@ -991,6 +991,18 @@ def _parse_win_disk_json(d: dict) -> dict:
     }
 
 
+def _windows_disk_identity_and_protection(disk_num: int):
+    """Return `(identity, prot)` for Windows `disk_num` in a single worker-safe call."""
+    dn = int(disk_num)
+    ident = _windows_disk_identity_by_index(dn)
+    prot = (
+        _target_protection_windows(dn, _fingerprint_from_identity(ident, dn), erase=False)
+        if ident is not None
+        else "unknown"
+    )
+    return ident, prot
+
+
 def _windows_disk_identity_by_index(disk_num: int) -> Optional[dict]:
     """Fresh live WMI snapshot of a physical disk's identity - Model,
     SerialNumber, Size, InterfaceType/BusType, disk signature, boot/system
@@ -4802,6 +4814,7 @@ __all__ = [_n for _n in (
     '_script_dev_mnt_cache',
     '_WIN_DISK_PS_QUERY',
     '_parse_win_disk_json',
+    '_windows_disk_identity_and_protection',
     '_windows_disk_identity_by_index',
     '_windows_disk_identity_by_letter_slow',
     '_windows_disk_identity_by_letter',

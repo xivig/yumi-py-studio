@@ -100,7 +100,7 @@ class DownloadTabMixin:
         tk.Label(hdr, text="Auto Download & Install", bg=C["bg"], fg=C["text"],
                  font=UF(13, "bold")).pack(side="left")
         styled_button(hdr, "Add Distros…", self._open_autodl_picker,
-                      accent=True, small=True).pack(side="right")
+                      accent=True, small=True, icon="plus-circle").pack(side="right")
         divider(f).pack(fill="x", padx=18, pady=(10, 0))
 
         outer = tk.Frame(f, bg=C["bg"])
@@ -141,13 +141,13 @@ class DownloadTabMixin:
 
         bottom = tk.Frame(outer, bg=C["bg"])
         bottom.pack(fill="x", pady=(10, 0))
-        self.autodl_start_btn = styled_button(bottom, "Start", self._autodl_start, accent=True)
+        self.autodl_start_btn = styled_button(bottom, "Start", self._autodl_start, accent=True, icon="play-fill")
         self.autodl_start_btn.pack(side="left")
         add_tooltip(self.autodl_start_btn,
                     "Begin downloading every distro queued for the selected "
                     "drive. Also resumes anything that failed or was "
                     "cancelled earlier. Other drives' queues are untouched.")
-        autodl_clear_btn = styled_button(bottom, "Clear Queue", self._autodl_clear, small=True)
+        autodl_clear_btn = styled_button(bottom, "Clear Queue", self._autodl_clear, small=True, icon="trash")
         autodl_clear_btn.pack(side="left", padx=(8, 0))
         add_tooltip(autodl_clear_btn,
                     "Remove everything queued for the selected drive only, "

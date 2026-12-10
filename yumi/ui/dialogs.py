@@ -62,15 +62,15 @@ class _StudioMessageBox:
         is_destructive = (eff_kind == "error") or bool(self._DESTRUCTIVE_RE.search(msg_str))
 
         if eff_kind == "error":
-            tone_c, soft_c, badge_txt, glyph = C["danger"], C["danger_soft"], "ERROR", "✕"
+            tone_c, soft_c, badge_txt, bs_icon = C["danger"], C["danger_soft"], "ERROR", "x-circle"
         elif is_destructive and buttons != "ok":
-            tone_c, soft_c, badge_txt, glyph = C["danger"], C["danger_soft"], "DESTRUCTIVE ACTION", "!"
+            tone_c, soft_c, badge_txt, bs_icon = C["danger"], C["danger_soft"], "DESTRUCTIVE ACTION", "exclamation-triangle"
         elif eff_kind == "warning":
-            tone_c, soft_c, badge_txt, glyph = C["warn"], C["warn_soft"], "WARNING", "!"
+            tone_c, soft_c, badge_txt, bs_icon = C["warn"], C["warn_soft"], "WARNING", "exclamation-triangle"
         elif eff_kind == "question" or buttons in ("yesno", "okcancel", "yesnocancel"):
-            tone_c, soft_c, badge_txt, glyph = C["accent"], C["accent_soft"], "CONFIRMATION", "?"
+            tone_c, soft_c, badge_txt, bs_icon = C["accent"], C["accent_soft"], "CONFIRMATION", "question-circle"
         else:
-            tone_c, soft_c, badge_txt, glyph = C["accent"], C["accent_soft"], "NOTICE", "i"
+            tone_c, soft_c, badge_txt, bs_icon = C["accent"], C["accent_soft"], "NOTICE", "info-circle"
 
         dlg = Toplevel(root)
         _apply_window_chrome(dlg)
@@ -83,31 +83,36 @@ class _StudioMessageBox:
             ignored()
         dlg.grab_set()
 
-        card = tk.Frame(dlg, bg=C["panel"], highlightthickness=1, highlightbackground=tone_c)
+        card = RoundedCard(
+            dlg, bg=C["panel"], border=tone_c,
+            outer_bg=C["bg"], radius=scaled(12), padx=scaled(16), pady=scaled(14), pad=4,
+        )
         card.pack(fill="both", expand=True, padx=scaled(16), pady=scaled(16))
-        tk.Frame(card, bg=tone_c, width=scaled(4)).pack(side="left", fill="y")
 
-        content = tk.Frame(card, bg=C["panel"])
-        content.pack(side="left", fill="both", expand=True, padx=scaled(16), pady=scaled(14))
+        content = tk.Frame(card.body, bg=C["panel"])
+        content.pack(fill="both", expand=True)
 
-        # Header row: icon badge + dialog title + tone pill
+        # Header row: Bootstrap Icon badge + dialog title + Bootstrap pill badge
         hdr = tk.Frame(content, bg=C["panel"])
         hdr.pack(fill="x", pady=(0, scaled(10)))
 
-        ico_sz = scaled(32)
-        cv = tk.Canvas(hdr, width=ico_sz, height=ico_sz, bg=C["panel"], highlightthickness=0, bd=0)
-        cv.pack(side="left", padx=(0, scaled(10)))
-        cv.create_oval(2, 2, ico_sz - 2, ico_sz - 2, fill=soft_c, outline=tone_c, width=2)
-        cv.create_text(ico_sz // 2, ico_sz // 2, text=glyph, fill=tone_c, font=UF(13, "bold"))
+        ico_box = RoundedCard(
+            hdr, bg=soft_c, border=tone_c, outer_bg=C["panel"],
+            radius=scaled(10), padx=scaled(7), pady=scaled(7), pad=2,
+        )
+        ico_box.pack(side="left", padx=(0, scaled(10)))
+        cv = tk.Canvas(ico_box.body, width=scaled(20), height=scaled(20), bg=soft_c, highlightthickness=0, bd=0)
+        cv.pack()
+        draw_bs_icon(cv, bs_icon, tone_c, size=scaled(20))
 
         tk.Label(
             hdr, text=str(title or "YUMI"), bg=C["panel"], fg=C["text"],
             font=UF(11, "bold"), anchor="w", justify="left", wraplength=scaled(300),
         ).pack(side="left", fill="x", expand=True)
 
-        tk.Label(
-            hdr, text=badge_txt, bg=soft_c, fg=tone_c,
-            font=UF(7, "bold"), padx=scaled(8), pady=scaled(3),
+        RoundedBadge(
+            hdr, text=badge_txt, bg=soft_c, fg=tone_c, border=tone_c,
+            outer_bg=C["panel"], font=UF(7, "bold"), padx=9, pady=3,
         ).pack(side="right", padx=(scaled(10), 0))
 
         # Split message into lead headline + optional secondary warning/detail block
@@ -126,13 +131,15 @@ class _StudioMessageBox:
             detail_txt = "\n\n".join(paragraphs[1:])
             detail_bg = soft_c if is_destructive else C["panel2"]
             detail_brd = tone_c if is_destructive else C["border"]
-            detail_box = tk.Frame(content, bg=detail_bg, highlightthickness=1, highlightbackground=detail_brd)
+            detail_box = RoundedCard(
+                content, bg=detail_bg, border=detail_brd,
+                outer_bg=C["panel"], radius=scaled(9), padx=scaled(12), pady=scaled(9), pad=2,
+            )
             detail_box.pack(fill="x", pady=(0, scaled(6)))
             tk.Label(
-                detail_box, text=detail_txt, bg=detail_bg,
+                detail_box.body, text=detail_txt, bg=detail_bg,
                 fg=(C["text"] if is_destructive else C["muted"]),
                 font=UF(9), justify="left", anchor="w", wraplength=scaled(430),
-                padx=scaled(12), pady=scaled(9),
             ).pack(fill="x")
 
         # Action footer
@@ -1215,10 +1222,10 @@ class DiagnosticsDialog(Toplevel):
         foot.pack(fill="x", padx=16, pady=(0, 12))
         self._count_lbl = tk.Label(foot, text="", bg=C["bg"], fg=C["muted"], font=UF(9))
         self._count_lbl.pack(side="left")
-        styled_button(foot, "Close", self.destroy, small=True).pack(side="right")
-        styled_button(foot, "Export Report…", self._export_report, small=True, accent=True).pack(side="right", padx=(0, 8))
-        styled_button(foot, "Copy Diagnostics", self._copy_diag, small=True).pack(side="right", padx=(0, 8))
-        styled_button(foot, "Refresh", self._refresh_view, small=True).pack(side="right", padx=(0, 8))
+        styled_button(foot, "Close", self.destroy, small=True, icon="x-circle").pack(side="right")
+        styled_button(foot, "Export Report…", self._export_report, small=True, accent=True, icon="download").pack(side="right", padx=(0, 8))
+        styled_button(foot, "Copy Diagnostics", self._copy_diag, small=True, icon="copy").pack(side="right", padx=(0, 8))
+        styled_button(foot, "Refresh", self._refresh_view, small=True, icon="arrow-repeat").pack(side="right", padx=(0, 8))
 
         self.bind("<Escape>", lambda _e: self.destroy())
         self.bind("<Control-f>", lambda _e: self._search_entry.focus_set())
