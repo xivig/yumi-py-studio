@@ -1444,7 +1444,8 @@ class ToolsTabMixin:
         src_drive = self.selected_drive or {}
         fast_clone = bool(getattr(self, "fast_clone_var", None) and self.fast_clone_var.get())
         src_has_ventoy = bool(src_drive.get("has_ventoy") or src_drive.get("has_yumi") or src_drive.get("prepared"))
-        src_has_fs = bool(src_drive.get("path")) and str(src_drive.get("fs") or "").upper() in ("FAT32", "FAT", "EXFAT", "NTFS", "EXT4", "VFAT")
+        src_fs_upper = str(src_drive.get("fs") or "").upper()
+        src_has_fs = bool(src_drive.get("path")) and src_fs_upper not in ("", "RAW", "?")
         used_gb = float(src_drive.get("used_gb") or 0.0)
         if src_bytes and dst_bytes and dst_bytes < src_bytes:
             if fast_clone and (src_has_ventoy or src_has_fs) and used_gb * (1024**3) < max(0, dst_bytes - 128 * 1024 * 1024):
@@ -1460,7 +1461,14 @@ class ToolsTabMixin:
                 ):
                     return
 
-        size_txt = f"{src_bytes / (1024**3):.1f} GB" if src_bytes else "unknown size"
+        if fast_clone and (src_has_ventoy or src_has_fs):
+            total_txt = f"{src_bytes / (1024**3):.1f} GB" if src_bytes else "unknown size"
+            if used_gb > 0:
+                size_txt = f"{used_gb:.2f} GB used of {total_txt} — Fast Clone: files only"
+            else:
+                size_txt = f"used files only of {total_txt} — Fast Clone"
+        else:
+            size_txt = f"{src_bytes / (1024**3):.1f} GB" if src_bytes else "unknown size"
         findings = self._systems_now(dest_drive)
         sys_txt = "\n".join(systems_warning_lines(findings)).replace("This drive", dst_label, 1)
         if any(f.get("system") for f in findings):

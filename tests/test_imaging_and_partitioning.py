@@ -402,6 +402,105 @@ class TestPartitioningAndFormattingPlans(unittest.TestCase):
             done = [m for m in msgs if m.get("type") == "done"]
             self.assertTrue(done and done[-1].get("rc") == 0)
 
+    def test_fast_clone_gpt_msr_plus_data_skips_full_raw_copy(self):
+        """GPT disks with a 16 MB MSR partition + main data volume must Fast Clone files only."""
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = Path(td) / "src_gpt"
+            dst_dir = Path(td) / "dst_gpt"
+            src_dir.mkdir(parents=True)
+            dst_dir.mkdir(parents=True)
+            (src_dir / "payload.bin").write_bytes(b"BANDHU_200MB_" * 1024)
+
+            gpt_parts = [
+                (17408, 16 * 1024 * 1024),              # 16 MB MSR (empty)
+                (16 * 1024 * 1024 + 65536, 58 * 1024**3),  # 58 GB Data
+            ]
+            part_info = {"disk_style": "gpt", "has_vtoyefi": False, "aux_fat": None, "unsupported_multi": False}
+
+            q = queue.Queue()
+            with mock.patch("yumi_engine.imaging.IS_WINDOWS", True), \
+                 mock.patch("yumi_engine.imaging.is_elevated", return_value=True), \
+                 mock.patch("yumi_engine.imaging._guard_job_target", return_value={"size_bytes": 58 * 1024**3}), \
+                 mock.patch("yumi_engine.imaging._windows_partition_layout", return_value=gpt_parts), \
+                 mock.patch("yumi_engine.imaging._inspect_source_partitions", return_value=part_info), \
+                 mock.patch("yumi_engine.imaging._check_target", return_value=(True, "", {})), \
+                 mock.patch("yumi_engine.imaging._windows_disk_identity_by_index", return_value={"serial": "SER6", "size_gb": 57.8}), \
+                 mock.patch("yumi_engine.imaging._diskpart_clear_readonly", return_value=0), \
+                 mock.patch("yumi_engine.imaging._run_diskpart_lines", return_value=0), \
+                 mock.patch("yumi_engine.imaging._wait_for_disk_volume", return_value=True), \
+                 mock.patch("yumi_engine.imaging._win_disk_drive_letter", return_value="Z:"), \
+                 mock.patch("yumi_engine.imaging._copy_mbr_bootcode_if_bios"), \
+                 mock.patch("yumi_engine.imaging._raw_block_copy") as mock_raw, \
+                 mock.patch("yumi_engine.imaging.drive_root", side_effect=lambda p, readonly=False: src_dir if str(p) == str(src_dir) else dst_dir):
+                imaging.run_clone_drive({
+                    "srcDevice": "7", "dstDevice": "6",
+                    "srcBytes": 58 * 1024**3, "dstBytes": 58 * 1024**3,
+                    "srcPath": str(src_dir), "srcHasVentoy": False,
+                    "srcFs": "FAT32", "srcLabel": "BANDHU",
+                    "fastClone": True, "verify": True, "expectedSerial": "SER6",
+                }, q)
+
+            mock_raw.assert_not_called()
+            self.assertEqual((dst_dir / "payload.bin").read_bytes(), (src_dir / "payload.bin").read_bytes())
+            msgs = []
+            while not q.empty():
+                msgs.append(q.get_nowait())
+            done = [m for m in msgs if m.get("type") == "done"]
+            self.assertTrue(done and done[-1].get("rc") == 0)
+
+    def test_fast_clone_small_fat_helper_and_bare_vtoyefi_detection(self):
+        """Small <=512 MB FAT helper partitions clone alongside files without copying 58 GB empty volume."""
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = Path(td) / "src_rufus"
+            dst_dir = Path(td) / "dst_rufus"
+            src_dir.mkdir(parents=True)
+            dst_dir.mkdir(parents=True)
+            (src_dir / "boot.dat").write_bytes(b"BOOT_" * 512)
+
+            rufus_parts = [
+                (1048576, 57 * 1024**3),
+                (57 * 1024**3 + 1048576, 1024 * 1024),  # 1 MB UEFI:NTFS helper
+            ]
+            part_info = {
+                "disk_style": "mbr",
+                "has_vtoyefi": False,
+                "aux_fat": (57 * 1024**3 + 1048576, 1024 * 1024, "fat"),
+                "unsupported_multi": False,
+            }
+
+            q = queue.Queue()
+            with mock.patch("yumi_engine.imaging.IS_WINDOWS", True), \
+                 mock.patch("yumi_engine.imaging.is_elevated", return_value=True), \
+                 mock.patch("yumi_engine.imaging._guard_job_target", return_value={"size_bytes": 58 * 1024**3}), \
+                 mock.patch("yumi_engine.imaging._windows_partition_layout", return_value=rufus_parts), \
+                 mock.patch("yumi_engine.imaging._inspect_source_partitions", return_value=part_info), \
+                 mock.patch("yumi_engine.imaging._copy_raw_partition_slice", return_value=True) as mock_aux, \
+                 mock.patch("yumi_engine.imaging._check_target", return_value=(True, "", {})), \
+                 mock.patch("yumi_engine.imaging._windows_disk_identity_by_index", return_value={"serial": "SER6", "size_gb": 57.8}), \
+                 mock.patch("yumi_engine.imaging._diskpart_clear_readonly", return_value=0), \
+                 mock.patch("yumi_engine.imaging._run_diskpart_lines", return_value=0), \
+                 mock.patch("yumi_engine.imaging._wait_for_disk_volume", return_value=True), \
+                 mock.patch("yumi_engine.imaging._win_disk_drive_letter", return_value="Z:"), \
+                 mock.patch("yumi_engine.imaging._copy_mbr_bootcode_if_bios"), \
+                 mock.patch("yumi_engine.imaging._raw_block_copy") as mock_raw, \
+                 mock.patch("yumi_engine.imaging.drive_root", side_effect=lambda p, readonly=False: src_dir if str(p) == str(src_dir) else dst_dir):
+                imaging.run_clone_drive({
+                    "srcDevice": "7", "dstDevice": "6",
+                    "srcBytes": 58 * 1024**3, "dstBytes": 58 * 1024**3,
+                    "srcPath": str(src_dir), "srcHasVentoy": False,
+                    "srcFs": "NTFS", "srcLabel": "BANDHU",
+                    "fastClone": True, "verify": True, "expectedSerial": "SER6",
+                }, q)
+
+            mock_raw.assert_not_called()
+            mock_aux.assert_called_once()
+            self.assertEqual((dst_dir / "boot.dat").read_bytes(), (src_dir / "boot.dat").read_bytes())
+
+            # Multi-OS (>512 MB second partition) must still safely require sector-by-sector clone
+            with mock.patch("yumi_engine.imaging.IS_WINDOWS", True):
+                big_multi = imaging._inspect_source_partitions("7", [(1048576, 4 * 1024**3), (5 * 1024**3, 8 * 1024**3)])
+            self.assertTrue(big_multi["unsupported_multi"])
+
 
 if __name__ == "__main__":
     unittest.main()
