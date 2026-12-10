@@ -1191,16 +1191,38 @@ class DiagnosticsDialog(Toplevel):
         self._search_entry.pack(side="left", padx=(6, 10), ipady=3)
         self._search_var.trace_add("write", lambda *_: self._refresh_view())
 
+        self._level_btns: Dict[str, RoundedBadge] = {}
+        lvl_tones = {
+            "ALL": "primary",
+            "ERROR": "danger",
+            "WARN": "warning",
+            "SUCCESS": "success",
+        }
+
+        def _pick_level(val: str):
+            self._level_var.set(val)
+            self._sync_level_pills()
+            self._refresh_view()
+
+        def _sync_level_pills():
+            cur = self._level_var.get()
+            for name, badge in self._level_btns.items():
+                if name == cur:
+                    bg_c, fg_c, brd_c = bs_badge_colors(lvl_tones[name])
+                else:
+                    bg_c, fg_c, brd_c = C["panel2"], C["muted"], C["border"]
+                badge.configure(bg=bg_c, fg=fg_c, highlightbackground=brd_c)
+
+        self._sync_level_pills = _sync_level_pills
         for lvl in ("ALL", "ERROR", "WARN", "SUCCESS"):
-            rb = tk.Radiobutton(
-                bar, text=lvl, value=lvl, variable=self._level_var,
-                command=self._refresh_view,
-                bg=C["panel2"], fg=C["text"], selectcolor=C["accent_soft"],
-                indicatoron=False, padx=10, pady=4, relief="flat", bd=0,
-                highlightthickness=1, highlightbackground=C["border"],
-                font=UF(8, "bold"), cursor="hand2",
+            rb = RoundedBadge(
+                bar, text=lvl, bg=C["panel2"], fg=C["muted"], border=C["border"],
+                outer_bg=C["bg"], font=UF(8, "bold"), padx=11, pady=4, cursor="hand2",
             )
             rb.pack(side="left", padx=3)
+            rb.bind("<Button-1>", lambda _e, v=lvl: _pick_level(v))
+            self._level_btns[lvl] = rb
+        _sync_level_pills()
 
         # Pack bottom footer BEFORE expanding body_outer so footer buttons are never clipped
         foot = tk.Frame(self, bg=C["bg"])

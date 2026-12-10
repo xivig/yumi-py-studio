@@ -986,7 +986,7 @@ def bs_alert(parent, title: str = "", text: str = "", kind: str = "info",
 
 
 def styled_button(parent, text, command=None, accent=False, danger=False,
-                  success=False, ghost=False, pill=False, small=False,
+                  success=False, ghost=False, pill: bool = True, small=False,
                   bold=False, variant: Optional[str] = None,
                   outline: bool = False, icon: Optional[str] = None, **kw):
     """Create a smooth rounded Bootstrap 5 Studio button with semantic variants,
@@ -1065,7 +1065,7 @@ def styled_button(parent, text, command=None, accent=False, danger=False,
         dis_bg = C["panel"]
         dis_border = C["border"]
 
-    pad = (14, 6) if small else (18, 9)
+    pad = (16, 6) if (small and pill) else ((14, 6) if small else ((22, 9) if pill else (18, 9)))
     weight = "bold" if (bold or v in ("primary", "success", "danger", "warning", "info")) else "normal"
     btn_font = UF(9 if small else 10, weight)
 
