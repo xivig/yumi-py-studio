@@ -19,6 +19,222 @@ from yumi.config.paths import (
 )
 from yumi.ui.widgets import *  # noqa: F401,F403
 
+_tk_native_messagebox = messagebox
+
+
+class _StudioMessageBox:
+    """Elite Studio-themed replacement for tkinter.messagebox matching YUMI's dark/light palette."""
+
+    _DESTRUCTIVE_RE = re.compile(
+        r"\b(erase|erases|erased|overwrite|wipe|cannot be undone|permanently|destroy)\b",
+        re.I,
+    )
+
+    def _run_dialog(
+        self,
+        title: str,
+        message: str,
+        *,
+        kind: str = "info",
+        buttons: str = "ok",
+        icon: Optional[str] = None,
+        default=None,
+        parent=None,
+    ):
+        root = parent or getattr(tk, "_default_root", None)
+        if root is None:
+            fn_map = {
+                ("info", "ok"): _tk_native_messagebox.showinfo,
+                ("warning", "ok"): _tk_native_messagebox.showwarning,
+                ("error", "ok"): _tk_native_messagebox.showerror,
+                ("question", "yesno"): _tk_native_messagebox.askyesno,
+                ("question", "okcancel"): _tk_native_messagebox.askokcancel,
+                ("question", "yesnocancel"): _tk_native_messagebox.askyesnocancel,
+            }
+            fn = fn_map.get((kind, buttons), _tk_native_messagebox.showinfo)
+            kw = {}
+            if icon is not None:
+                kw["icon"] = icon
+            return fn(title, message, **kw)
+
+        eff_kind = (icon or kind or "info").lower()
+        msg_str = str(message or "").strip()
+        is_destructive = (eff_kind == "error") or bool(self._DESTRUCTIVE_RE.search(msg_str))
+
+        if eff_kind == "error":
+            tone_c, soft_c, badge_txt, glyph = C["danger"], C["danger_soft"], "ERROR", "✕"
+        elif is_destructive and buttons != "ok":
+            tone_c, soft_c, badge_txt, glyph = C["danger"], C["danger_soft"], "DESTRUCTIVE ACTION", "!"
+        elif eff_kind == "warning":
+            tone_c, soft_c, badge_txt, glyph = C["warn"], C["warn_soft"], "WARNING", "!"
+        elif eff_kind == "question" or buttons in ("yesno", "okcancel", "yesnocancel"):
+            tone_c, soft_c, badge_txt, glyph = C["accent"], C["accent_soft"], "CONFIRMATION", "?"
+        else:
+            tone_c, soft_c, badge_txt, glyph = C["accent"], C["accent_soft"], "NOTICE", "i"
+
+        dlg = Toplevel(root)
+        _apply_window_chrome(dlg)
+        dlg.title(str(title or "YUMI"))
+        dlg.configure(bg=C["bg"])
+        dlg.resizable(False, False)
+        try:
+            dlg.transient(root)
+        except Exception:
+            ignored()
+        dlg.grab_set()
+
+        card = tk.Frame(dlg, bg=C["panel"], highlightthickness=1, highlightbackground=tone_c)
+        card.pack(fill="both", expand=True, padx=scaled(16), pady=scaled(16))
+        tk.Frame(card, bg=tone_c, width=scaled(4)).pack(side="left", fill="y")
+
+        content = tk.Frame(card, bg=C["panel"])
+        content.pack(side="left", fill="both", expand=True, padx=scaled(16), pady=scaled(14))
+
+        # Header row: icon badge + dialog title + tone pill
+        hdr = tk.Frame(content, bg=C["panel"])
+        hdr.pack(fill="x", pady=(0, scaled(10)))
+
+        ico_sz = scaled(32)
+        cv = tk.Canvas(hdr, width=ico_sz, height=ico_sz, bg=C["panel"], highlightthickness=0, bd=0)
+        cv.pack(side="left", padx=(0, scaled(10)))
+        cv.create_oval(2, 2, ico_sz - 2, ico_sz - 2, fill=soft_c, outline=tone_c, width=2)
+        cv.create_text(ico_sz // 2, ico_sz // 2, text=glyph, fill=tone_c, font=UF(13, "bold"))
+
+        tk.Label(
+            hdr, text=str(title or "YUMI"), bg=C["panel"], fg=C["text"],
+            font=UF(11, "bold"), anchor="w", justify="left", wraplength=scaled(300),
+        ).pack(side="left", fill="x", expand=True)
+
+        tk.Label(
+            hdr, text=badge_txt, bg=soft_c, fg=tone_c,
+            font=UF(7, "bold"), padx=scaled(8), pady=scaled(3),
+        ).pack(side="right", padx=(scaled(10), 0))
+
+        # Split message into lead headline + optional secondary warning/detail block
+        paragraphs = [p.strip() for p in re.split(r"\n\s*\n", msg_str) if p.strip()]
+        if not paragraphs:
+            paragraphs = [""]
+
+        lead_txt = paragraphs[0]
+        tk.Label(
+            content, text=lead_txt, bg=C["panel"], fg=C["text"],
+            font=UF(10, "bold" if len(paragraphs) > 1 else "normal"),
+            justify="left", anchor="w", wraplength=scaled(450),
+        ).pack(fill="x", pady=(0, scaled(8) if len(paragraphs) > 1 else scaled(4)))
+
+        if len(paragraphs) > 1:
+            detail_txt = "\n\n".join(paragraphs[1:])
+            detail_bg = soft_c if is_destructive else C["panel2"]
+            detail_brd = tone_c if is_destructive else C["border"]
+            detail_box = tk.Frame(content, bg=detail_bg, highlightthickness=1, highlightbackground=detail_brd)
+            detail_box.pack(fill="x", pady=(0, scaled(6)))
+            tk.Label(
+                detail_box, text=detail_txt, bg=detail_bg,
+                fg=(C["text"] if is_destructive else C["muted"]),
+                font=UF(9), justify="left", anchor="w", wraplength=scaled(430),
+                padx=scaled(12), pady=scaled(9),
+            ).pack(fill="x")
+
+        # Action footer
+        default_ret = "ok" if buttons == "ok" else (False if buttons in ("yesno", "okcancel") else None)
+        state = {"val": default_ret}
+
+        def _finish(val):
+            state["val"] = val
+            try:
+                dlg.destroy()
+            except Exception:
+                ignored()
+
+        btn_row = tk.Frame(content, bg=C["panel"])
+        btn_row.pack(fill="x", pady=(scaled(12), 0))
+
+        if buttons == "ok":
+            ok_btn = styled_button(
+                btn_row, "OK", lambda: _finish("ok"),
+                danger=(eff_kind == "error"), accent=(eff_kind != "error"), bold=True,
+            )
+            ok_btn.pack(side="right")
+            ret_action = lambda _e=None: _finish("ok")
+            esc_action = lambda _e=None: _finish("ok")
+        elif buttons == "yesnocancel":
+            styled_button(btn_row, "Cancel", lambda: _finish(None)).pack(side="right")
+            styled_button(btn_row, "No", lambda: _finish(False)).pack(side="right", padx=(0, scaled(8)))
+            styled_button(
+                btn_row, "Yes", lambda: _finish(True),
+                danger=is_destructive, accent=(not is_destructive), bold=True,
+            ).pack(side="right", padx=(0, scaled(8)))
+            ret_action = lambda _e=None: _finish(False if str(default).lower() == "no" else True)
+            esc_action = lambda _e=None: _finish(None)
+        else:
+            pos_lbl = "Yes" if buttons == "yesno" else "OK"
+            neg_lbl = "No" if buttons == "yesno" else "Cancel"
+            styled_button(btn_row, neg_lbl, lambda: _finish(False)).pack(side="right")
+            styled_button(
+                btn_row, pos_lbl, lambda: _finish(True),
+                danger=is_destructive, accent=(not is_destructive), bold=True,
+            ).pack(side="right", padx=(0, scaled(8)))
+            ret_action = lambda _e=None: _finish(False if str(default).lower() == "no" else True)
+            esc_action = lambda _e=None: _finish(False)
+
+        dlg._studio_action = _finish
+        dlg.bind("<Return>", ret_action)
+        dlg.bind("<Escape>", esc_action)
+        dlg.protocol("WM_DELETE_WINDOW", esc_action)
+
+        # Center cleanly on parent window
+        try:
+            dlg.update_idletasks()
+            rx = root.winfo_rootx()
+            ry = root.winfo_rooty()
+            rw = root.winfo_width() or scaled(700)
+            rh = root.winfo_height() or scaled(500)
+            dw = dlg.winfo_reqwidth()
+            dh = dlg.winfo_reqheight()
+            x = max(20, rx + (rw - dw) // 2)
+            y = max(20, ry + (rh - dh) // 2)
+            dlg.geometry(f"+{x}+{y}")
+        except Exception:
+            ignored()
+
+        try:
+            dlg.focus_force()
+        except Exception:
+            ignored()
+
+        dlg.wait_window()
+        return state["val"]
+
+    def showinfo(self, title="Info", message="", parent=None, **kw):
+        return self._run_dialog(title, message, kind="info", buttons="ok", icon=kw.get("icon"), parent=parent)
+
+    def showwarning(self, title="Warning", message="", parent=None, **kw):
+        return self._run_dialog(title, message, kind="warning", buttons="ok", icon=kw.get("icon"), parent=parent)
+
+    def showerror(self, title="Error", message="", parent=None, **kw):
+        return self._run_dialog(title, message, kind="error", buttons="ok", icon=kw.get("icon"), parent=parent)
+
+    def askyesno(self, title="Confirm", message="", parent=None, **kw):
+        return bool(self._run_dialog(
+            title, message, kind="question", buttons="yesno",
+            icon=kw.get("icon"), default=kw.get("default"), parent=parent,
+        ))
+
+    def askokcancel(self, title="Confirm", message="", parent=None, **kw):
+        return bool(self._run_dialog(
+            title, message, kind="question", buttons="okcancel",
+            icon=kw.get("icon"), default=kw.get("default"), parent=parent,
+        ))
+
+    def askyesnocancel(self, title="Confirm", message="", parent=None, **kw):
+        return self._run_dialog(
+            title, message, kind="question", buttons="yesnocancel",
+            icon=kw.get("icon"), default=kw.get("default"), parent=parent,
+        )
+
+
+messagebox = _StudioMessageBox()
+
 
 
 # ═════════════════════════════════════════════════════════════════════════
@@ -1249,6 +1465,8 @@ __all__ = [
     "DiagnosticsDialog",
     "FirstRunWizard",
     "_show_license_dialog",
+    "_StudioMessageBox",
+    "messagebox",
 ]
 
 

@@ -214,6 +214,46 @@ class TestRefactoredArchitectureAndHeadlessTkSmoke(unittest.TestCase):
         self.assertIsNotNone(chosen)
         self.assertEqual(chosen["disk_num"], "6")
 
+    def test_studio_messagebox_replaces_native_alerts_and_confirms(self):
+        try:
+            import tkinter as tk
+            probe = tk.Tk()
+            probe.withdraw()
+            probe.destroy()
+        except Exception as exc:
+            self.skipTest(f"Tk display unavailable in this environment: {exc}")
+
+        from yumi.ui import dialogs
+        with mock.patch.dict(os.environ, {"YUMI_TEST_NO_WIZARD": "1"}), \
+             mock.patch("yumi.ui.main_window.list_drives", return_value=[]):
+            app = yumi.ui.main_window.YumiApp()
+            app.withdraw()
+
+            def _click(val):
+                for w in app.winfo_children():
+                    if isinstance(w, tk.Toplevel) and hasattr(w, "_studio_action"):
+                        w._studio_action(val)
+
+            app.after(60, lambda: _click(True))
+            res_yes = dialogs.messagebox.askyesno(
+                "Clone drive - this erases the destination",
+                "Clone Bandhu (57.8 GB)\nonto Disk 6?\n\n"
+                "This permanently erases everything on Disk 6 (F:), and replaces it. "
+                "This cannot be undone.\n\nContinue?",
+                icon="warning",
+                parent=app,
+            )
+            self.assertTrue(res_yes)
+
+            app.after(60, lambda: _click(False))
+            res_no = dialogs.messagebox.askyesno("Confirm", "Proceed?", parent=app)
+            self.assertFalse(res_no)
+
+            app.after(60, lambda: _click("ok"))
+            res_info = dialogs.messagebox.showinfo("Done", "All good.", parent=app)
+            self.assertEqual(res_info, "ok")
+            app.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()
