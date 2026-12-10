@@ -143,6 +143,7 @@ class ToolsTabMixin:
         self.verify_backup_var = BooleanVar(value=bool(_SETTINGS.get("verify_default", True)))
         self.verify_write_var  = BooleanVar(value=True)
         self.verify_clone_var  = BooleanVar(value=bool(_SETTINGS.get("verify_default", True)))
+        self.fast_clone_var    = BooleanVar(value=True)
         self.new_disk_id_var   = BooleanVar(value=False)
         self.tools_dry_run_var = BooleanVar(value=False)
         self._dt_backup_size_var = tk.StringVar(value="")
@@ -293,7 +294,10 @@ class ToolsTabMixin:
         clone_box = make_card(
             "Copy this drive to another drive", "ERASES THE OTHER DISK", "danger",
             "Copies this drive straight onto a second drive, with no file in between.")
-        make_check(clone_box, "Check the copy afterwards (takes about twice as long)",
+        make_check(clone_box,
+                   "Fast clone — copy bootloader & used files only when possible (much faster)",
+                   self.fast_clone_var)
+        make_check(clone_box, "Check the copy afterwards (verifies files or full sectors)",
                    self.verify_clone_var)
         self._lockable(styled_button(clone_box, "Choose Other Drive…", self.on_clone_click)).pack(
             anchor="w", padx=14, pady=(10, 12))
@@ -1210,16 +1214,23 @@ class ToolsTabMixin:
                                   "Couldn't determine the physical disk for that drive.")
             return
 
+        src_drive = self.selected_drive or {}
+        fast_clone = bool(getattr(self, "fast_clone_var", None) and self.fast_clone_var.get())
+        src_has_ventoy = bool(src_drive.get("has_ventoy") or src_drive.get("has_yumi") or src_drive.get("prepared"))
+        used_gb = float(src_drive.get("used_gb") or 0.0)
         if src_bytes and dst_bytes and dst_bytes < src_bytes:
-            if not messagebox.askyesno(
-                "Destination is smaller",
-                f"{dst_label} ({dst_bytes / (1024**3):.1f} GB) is smaller than "
-                f"{src_label} ({src_bytes / (1024**3):.1f} GB). The clone will be "
-                "truncated at the end of the destination drive and may not boot "
-                "or mount correctly.\n\nContinue anyway?",
-                icon="warning",
-            ):
-                return
+            if fast_clone and src_has_ventoy and used_gb * (1024**3) < max(0, dst_bytes - 128 * 1024 * 1024):
+                pass  # Fast clone reinstalls bootloader cleanly and copies used files only
+            else:
+                if not messagebox.askyesno(
+                    "Destination is smaller",
+                    f"{dst_label} ({dst_bytes / (1024**3):.1f} GB) is smaller than "
+                    f"{src_label} ({src_bytes / (1024**3):.1f} GB). The clone will be "
+                    "truncated at the end of the destination drive and may not boot "
+                    "or mount correctly.\n\nContinue anyway?",
+                    icon="warning",
+                ):
+                    return
 
         size_txt = f"{src_bytes / (1024**3):.1f} GB" if src_bytes else "unknown size"
         findings = self._systems_now(dest_drive)
@@ -1256,6 +1267,11 @@ class ToolsTabMixin:
         self._start_job(run_clone_drive, {
             "srcDevice": src_device, "dstDevice": dst_device,
             "srcBytes": src_bytes, "dstBytes": dst_bytes,
+            "srcPath": src_drive.get("path", ""),
+            "srcHasVentoy": src_has_ventoy,
+            "srcFs": src_drive.get("fs", "EXFAT"),
+            "srcLabel": src_drive.get("label", "YUMI"),
+            "fastClone": fast_clone,
             "dstLetters": dest_drive.get("letters", []),
             "dstRemovable": dest_drive.get("removable", True),
             "verify": self.verify_clone_var.get(),
@@ -1265,5 +1281,5 @@ class ToolsTabMixin:
             "dstBlocked": _clone_dest_blocked_reason(dest_drive),
         }, title=("Previewing drive clone (Dry Run)…" if is_dry_clone else "Cloning drive…"),
            on_done=lambda: (self._refresh_drives_and_status(), self._refresh_tools_audit_history()),
-           cancelable=IS_WINDOWS)
+           cancelable=True)
 

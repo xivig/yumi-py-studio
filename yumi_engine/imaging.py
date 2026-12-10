@@ -50,10 +50,13 @@ from .drives import (  # noqa: F401
     _device_is_boot_backing,
     _guard_job_target,
     _inject_linux_guard,
+    _linux_partition_layout,
     _physical_fp,
     _windows_disk_identity_by_index,
     _windows_letter_fstype,
+    _windows_partition_layout,
     _windows_volume_info_win32,
+    drive_root,
     is_elevated,
     yumi_root,
 )
@@ -1029,7 +1032,7 @@ def _copy_progress_label(copied: int, cap_bytes: int, elapsed: float,
 
 def _raw_block_copy(src_path: str, dst_path: str, q: queue.Queue, *,
                      cap_bytes: int = 0, label_prefix: str = "Copying",
-                     block_size: int = 4 * 1024 * 1024,
+                     block_size: int = 16 * 1024 * 1024,
                      compute_hash: bool = False,
                      cancel_event: Optional[threading.Event] = None,
                      dst_handle=None,
@@ -1087,6 +1090,9 @@ def _raw_block_copy(src_path: str, dst_path: str, q: queue.Queue, *,
     fdst = dst_handle
     owns_dst = dst_handle is None
     use_defer = ((dst_handle is not None) or _is_win_device_path(dst_path)) if defer_head is None else bool(defer_head)
+    reader_thread = None
+    stop_reader = threading.Event()
+    buf_q: queue.Queue = queue.Queue(maxsize=2)
 
     next_milestone = 25
 
@@ -1111,6 +1117,49 @@ def _raw_block_copy(src_path: str, dst_path: str, q: queue.Queue, *,
         remaining = cap_bytes - planned
         return min(block_size, remaining) if remaining > 0 else 0
 
+    def _start_reader(initial_chunk: Optional[bytes] = None):
+        nonlocal reader_thread
+        def _produce():
+            try:
+                if initial_chunk:
+                    if hasher is not None:
+                        hasher.update(initial_chunk)
+                    while not stop_reader.is_set():
+                        try:
+                            buf_q.put(("data", initial_chunk), timeout=0.2)
+                            break
+                        except queue.Full:
+                            continue
+                while not stop_reader.is_set() and (cancel_event is None or not cancel_event.is_set()):
+                    nxt = _next_limit()
+                    if nxt <= 0:
+                        break
+                    chunk = fsrc.read(nxt)
+                    if not chunk:
+                        break
+                    planned_add(len(chunk))
+                    if hasher is not None:
+                        hasher.update(chunk)
+                    while not stop_reader.is_set():
+                        try:
+                            buf_q.put(("data", chunk), timeout=0.2)
+                            break
+                        except queue.Full:
+                            continue
+                buf_q.put(("eof", None))
+            except Exception as exc:
+                try:
+                    buf_q.put(("err", exc), timeout=1.0)
+                except Exception:
+                    pass
+
+        def planned_add(n: int):
+            nonlocal planned
+            planned += n
+
+        reader_thread = threading.Thread(target=_produce, daemon=True)
+        reader_thread.start()
+
     try:
         size_hint = f" ({cap_bytes / (1024**3):.1f} GB)" if cap_bytes >= 1024**3 else (
             f" ({cap_bytes // (1024 * 1024)} MB)" if cap_bytes >= 1024 * 1024 else ""
@@ -1132,27 +1181,27 @@ def _raw_block_copy(src_path: str, dst_path: str, q: queue.Queue, *,
             nxt = _next_limit()
             if nxt > 0:
                 second_chunk = fsrc.read(nxt)
+                if second_chunk:
+                    planned += len(second_chunk)
 
         if first_chunk and use_defer and second_chunk:
             # Skip sector 0..len(first_chunk) until the end so Windows never sees
             # an MBR/GPT partition table and mounts the volume mid-copy.
             fdst.seek(len(first_chunk))
-            pending = second_chunk
-            while pending:
+            _start_reader(second_chunk)
+            while True:
                 if cancel_event is not None and cancel_event.is_set():
                     fdst.flush()
                     q.put({"type": "log", "text": f"{label_prefix} cancelled by user."})
                     return 2, copied, None
-                planned += len(pending)
-                if hasher is not None:
-                    hasher.update(pending)
-                fdst.write(pending)
-                copied += len(pending)
-                _emit_progress()
-                nxt = _next_limit()
-                if nxt <= 0:
+                kind, payload = buf_q.get()
+                if kind == "eof":
                     break
-                pending = fsrc.read(nxt)
+                if kind == "err":
+                    raise payload
+                fdst.write(payload)
+                copied += len(payload)
+                _emit_progress()
             if cancel_event is not None and cancel_event.is_set():
                 fdst.flush()
                 q.put({"type": "log", "text": f"{label_prefix} cancelled by user."})
@@ -1162,6 +1211,7 @@ def _raw_block_copy(src_path: str, dst_path: str, q: queue.Queue, *,
             copied += len(first_chunk)
             _emit_progress()
         elif first_chunk:
+            _start_reader()
             fdst.write(first_chunk)
             copied += len(first_chunk)
             _emit_progress()
@@ -1169,24 +1219,28 @@ def _raw_block_copy(src_path: str, dst_path: str, q: queue.Queue, *,
                 if cancel_event is not None and cancel_event.is_set():
                     fdst.flush()
                     q.put({"type": "log", "text": f"{label_prefix} cancelled by user."})
-                    return 2, copied, (hasher.hexdigest() if hasher is not None else None)
-                nxt = _next_limit()
-                if nxt <= 0:
+                    return 2, copied, None
+                kind, payload = buf_q.get()
+                if kind == "eof":
                     break
-                chunk = fsrc.read(nxt)
-                if not chunk:
-                    break
-                planned += len(chunk)
-                if hasher is not None:
-                    hasher.update(chunk)
-                fdst.write(chunk)
-                copied += len(chunk)
+                if kind == "err":
+                    raise payload
+                fdst.write(payload)
+                copied += len(payload)
                 _emit_progress()
         fdst.flush()
     except Exception as exc:
         q.put({"type": "error", "text": f"{label_prefix} failed: {exc}"})
         return 1, copied, None
     finally:
+        stop_reader.set()
+        while True:
+            try:
+                buf_q.get_nowait()
+            except queue.Empty:
+                break
+        if reader_thread is not None and reader_thread.is_alive():
+            reader_thread.join(timeout=2.0)
         try:
             if fsrc is not None:
                 fsrc.close()
@@ -1202,7 +1256,7 @@ def _raw_block_copy(src_path: str, dst_path: str, q: queue.Queue, *,
 
 def _verify_raw_copy(path: str, expected_hex: str, total_bytes: int,
                       q: queue.Queue, label_prefix: str = "Verifying",
-                      block_size: int = 4 * 1024 * 1024,
+                      block_size: int = 16 * 1024 * 1024,
                       cancel_event: Optional[threading.Event] = None
                       ) -> Optional[bool]:
     """Re-read `path` (a physical drive, volume, or plain file) and check
@@ -2023,6 +2077,323 @@ def _run_flash_image_inner(body: dict, q: queue.Queue):
     q.put({"type": "done", "rc": rc})
 
 
+_SMART_CLONE_SKIP_DIRS = {
+    "system volume information",
+    "$recycle.bin",
+    "found.000",
+    "lost+found",
+    ".trashes",
+}
+
+
+def _collect_tree_files(root: Path) -> Tuple[int, List[Tuple[str, int]]]:
+    """Walk *root* skipping OS metadata folders and return (total_bytes, [(rel_path, size), ...])."""
+    total = 0
+    items: List[Tuple[str, int]] = []
+    for cur, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d.lower() not in _SMART_CLONE_SKIP_DIRS)
+        cur_p = Path(cur)
+        for fn in sorted(files):
+            fp = cur_p / fn
+            try:
+                st = fp.stat()
+            except OSError:
+                continue
+            rel = str(fp.relative_to(root))
+            total += int(st.st_size)
+            items.append((rel, int(st.st_size)))
+    return total, items
+
+
+def _smart_copy_tree(
+    src_root: Path,
+    dst_root: Path,
+    rel_files: List[Tuple[str, int]],
+    total_bytes: int,
+    q: queue.Queue,
+    *,
+    verify: bool = True,
+    cancel_event: Optional[threading.Event] = None,
+    chunk_size: int = 4 * 1024 * 1024,
+) -> int:
+    """Copy *rel_files* from *src_root* to *dst_root* with smooth progress and optional SHA-256 verification."""
+    copied = 0
+    last_pct = -1
+    last_emit_t = 0.0
+    start_t = time.time()
+    digests: Dict[str, Tuple[str, int]] = {}
+
+    def _emit(prefix: str, done_b: int, tot_b: int, t0: float):
+        nonlocal last_pct, last_emit_t
+        now = time.time()
+        pct = int(done_b / tot_b * 100) if tot_b else 100
+        if (now - last_emit_t) >= 0.5 or pct != last_pct:
+            pct, label = _copy_progress_label(done_b, tot_b, now - t0, prefix)
+            last_pct, last_emit_t = pct, now
+            q.put({"type": "progress", "pct": pct, "label": label})
+
+    for rel, fsize in rel_files:
+        if cancel_event is not None and cancel_event.is_set():
+            q.put({"type": "log", "text": "Fast clone cancelled by user."})
+            return 2
+        sp = src_root / rel
+        dp = dst_root / rel
+        dp.parent.mkdir(parents=True, exist_ok=True)
+        fh = hashlib.sha256() if verify else None
+        partial = False
+        try:
+            with open(sp, "rb") as rf, open(dp, "wb") as wf:
+                partial = True
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("cancelled")
+                    buf = rf.read(chunk_size)
+                    if not buf:
+                        break
+                    wf.write(buf)
+                    if fh is not None:
+                        fh.update(buf)
+                    copied += len(buf)
+                    _emit("Cloning files", copied, total_bytes, start_t)
+                wf.flush()
+            partial = False
+            try:
+                shutil.copystat(str(sp), str(dp))
+            except Exception:
+                ignored()
+            if fh is not None:
+                digests[rel] = (fh.hexdigest(), fsize)
+        except InterruptedError:
+            if partial:
+                try:
+                    dp.unlink(missing_ok=True)
+                except Exception:
+                    ignored()
+            q.put({"type": "log", "text": "Fast clone cancelled by user."})
+            return 2
+        except Exception as exc:
+            if partial:
+                try:
+                    dp.unlink(missing_ok=True)
+                except Exception:
+                    ignored()
+            q.put({"type": "error", "text": f"Failed copying {rel}: {exc}"})
+            return 1
+
+    if verify and digests:
+        q.put({"type": "log", "text": f"Verifying {len(digests)} copied file(s) ..."})
+        v_done = 0
+        last_pct = -1
+        last_emit_t = 0.0
+        v_t0 = time.time()
+        for rel, (expected_hex, _sz) in digests.items():
+            dp = dst_root / rel
+            vh = hashlib.sha256()
+            try:
+                with open(dp, "rb") as rf:
+                    while True:
+                        if cancel_event is not None and cancel_event.is_set():
+                            q.put({"type": "log", "text": "Verification cancelled by user."})
+                            return 2
+                        buf = rf.read(chunk_size)
+                        if not buf:
+                            break
+                        vh.update(buf)
+                        v_done += len(buf)
+                        _emit("Verifying files", v_done, total_bytes, v_t0)
+            except Exception as exc:
+                q.put({"type": "error", "text": f"Verification read failed for {rel}: {exc}"})
+                return 1
+            if vh.hexdigest() != expected_hex:
+                q.put({"type": "error", "text": f"Verification FAILED for {rel} (SHA-256 mismatch)."})
+                return 1
+        q.put({"type": "log", "text": "File verification passed - all copied files match the source."})
+    return 0
+
+
+def _mbr_trimmed_clone_bytes(src_path: str, cap_bytes: int, src_device: str,
+                             q: queue.Queue) -> int:
+    """For non-GPT (MBR) raw disks with large unallocated space at the end, trim copy at last partition end."""
+    if not cap_bytes:
+        return cap_bytes
+    try:
+        with _open_copy_endpoint(src_path, writable=False) as f:
+            head = f.read(1024)
+        if len(head) >= 520 and head[512:520] == b"EFI PART":
+            return cap_bytes  # GPT places its backup header at the final sectors of the disk
+    except Exception:
+        return cap_bytes
+
+    max_end = 0
+    try:
+        if IS_WINDOWS and str(src_device).isdigit():
+            parts = _windows_partition_layout(int(src_device))
+            if parts:
+                max_end = max(int(start) + int(length) for start, length in parts)
+        elif not IS_WINDOWS and src_device:
+            parts = _linux_partition_layout(src_device)
+            if parts:
+                max_end = max((int(start_sec) + int(size_sec)) * 512 for start_sec, size_sec in parts)
+    except Exception:
+        return cap_bytes
+
+    if max_end > 0:
+        margin = 4 * 1024 * 1024
+        trimmed = min(cap_bytes, max_end + margin)
+        if trimmed < cap_bytes - 64 * 1024 * 1024:
+            q.put({"type": "log",
+                   "text": f"Trimming unallocated trailing space: cloning "
+                           f"{trimmed / 1024**3:.1f} GB instead of {cap_bytes / 1024**3:.1f} GB."})
+            return trimmed
+    return cap_bytes
+
+
+def _try_fast_ventoy_clone(body: dict, q: queue.Queue, tracker: JobTracker,
+                           _finish_clone) -> Optional[bool]:
+    """Run fast file-level clone for Ventoy/YUMI prepared drives when eligible.
+
+    Returns None when fallback to sector-by-sector raw clone is appropriate, or
+    True once the clone job has finished (success, cancel, or pre/post failure).
+    """
+    if not body.get("fastClone"):
+        return None
+    if not IS_WINDOWS and os.geteuid() != 0:
+        return None
+    src_path = str(body.get("srcPath") or "").strip()
+    if not src_path:
+        return None
+    src_root = drive_root(src_path, readonly=True)
+    if src_root is None or not src_root.is_dir():
+        return None
+    looks_ventoy = bool(body.get("srcHasVentoy")) or (src_root / "ventoy").is_dir() or (src_root / "YUMI").is_dir()
+    if not looks_ventoy:
+        return None
+
+    dst_device = body.get("dstDevice", "")
+    dst_bytes = int(body.get("dstBytes", 0) or 0)
+    verify = bool(body.get("verify", True))
+    dry_run = bool(body.get("dry_run", False))
+    cancel_event = body.get("cancel_event")
+
+    def log(msg, typ="log"):
+        q.put({"type": typ, "text": msg})
+
+    used_bytes, rel_files = _collect_tree_files(src_root)
+    if dst_bytes and used_bytes > max(0, dst_bytes - 96 * 1024 * 1024):
+        msg = (f"Source files need {used_bytes / 1024**3:.1f} GB, which exceeds "
+               f"destination usable capacity ({dst_bytes / 1024**3:.1f} GB).")
+        log(msg, "error")
+        _finish_clone(1, msg)
+        return True
+
+    if dry_run:
+        plan = [
+            f"Fast Clone mode: YUMI/Ventoy bootloader install + {len(rel_files)} files ({used_bytes / 1024**3:.2f} GB)",
+            f"Destination: Disk {dst_device}",
+            f"Per-file SHA-256 verification: {verify}",
+        ]
+        q.put({"type": "dry_run", "operation": "clone_drive", "recoverable": False, "plan": plan})
+        for ln in plan:
+            log(f"[DRY RUN] {ln}")
+        log(recovery_guidance("clone_drive", "dry_run"))
+        _finish_clone(0, "Dry-run validated")
+        return True
+
+    tracker.transition(JobPhase.PREPARING, "Reconfirming destination identity before fast clone")
+    expected_serial = body.get("expectedSerial", "")
+    if IS_WINDOWS and str(dst_device).isdigit():
+        ok_pre, why_pre, _ = _check_target(body.get("dstFingerprint"), disk_num=dst_device, erase=True)
+        if not ok_pre:
+            log(why_pre, "error")
+            _finish_clone(1, why_pre)
+            return True
+        if expected_serial:
+            id_pre = _windows_disk_identity_by_index(int(dst_device))
+            if id_pre is None or (id_pre.get("serial") and id_pre["serial"] != expected_serial):
+                msg = f"Disk {dst_device} identity/serial mismatch before prepare. Aborting safely."
+                log(msg, "error")
+                _finish_clone(1, msg)
+                return True
+
+    log(f"Fast Clone: preparing Ventoy bootloader and copying {len(rel_files)} files "
+        f"({used_bytes / (1024**3):.2f} GB) instead of full empty disk ...")
+    tracker.mark_irreversible()
+
+    from .jobs import run_prepare
+
+    prep_fs = str(body.get("srcFs") or "EXFAT").strip().upper()
+    if prep_fs in ("FAT", "VFAT", "FAT32"):
+        prep_fs = "FAT32"
+    elif prep_fs not in ("EXFAT", "NTFS", "FAT32"):
+        prep_fs = "EXFAT"
+    prep_label = str(body.get("srcLabel") or "YUMI").strip() or "YUMI"
+    prep_body = {
+        "mode": "install",
+        "label": prep_label,
+        "fs": prep_fs,
+        "nosb": bool(body.get("srcNosb", False)),
+        "fingerprint": body.get("dstFingerprint"),
+        "cancel_event": cancel_event,
+    }
+    if IS_WINDOWS and str(dst_device).isdigit():
+        prep_body["phys_drive"] = int(dst_device)
+    else:
+        prep_body["device"] = dst_device
+
+    prep_q: queue.Queue = queue.Queue()
+    prep_res = {"rc": 1, "device": None}
+
+    def _run_prep():
+        run_prepare(prep_body, prep_q)
+
+    t = threading.Thread(target=_run_prep, daemon=True)
+    t.start()
+    while True:
+        msg = prep_q.get()
+        if msg.get("type") == "done":
+            prep_res["rc"] = int(msg.get("rc", 1))
+            prep_res["device"] = msg.get("device")
+            break
+        q.put(msg)
+    t.join(timeout=2.0)
+
+    if prep_res["rc"] != 0:
+        _finish_clone(prep_res["rc"], "Fast clone bootloader prepare step failed")
+        return True
+
+    dst_root: Optional[Path] = None
+    candidates = []
+    if prep_res.get("device"):
+        d_dev = str(prep_res["device"])
+        candidates.append(f"{d_dev}:\\" if (IS_WINDOWS and len(d_dev.rstrip(":\\")) == 1) else d_dev)
+    if not IS_WINDOWS and dst_device:
+        candidates.append(str(dst_device))
+    for _ in range(10):
+        for cand in candidates:
+            dst_root = drive_root(cand)
+            if dst_root is not None and dst_root.is_dir():
+                break
+        if dst_root is not None:
+            break
+        time.sleep(0.5)
+
+    if dst_root is None:
+        msg = "Bootloader prepared on destination, but the partition did not mount yet."
+        log(msg, "error")
+        _finish_clone(1, msg)
+        return True
+
+    tracker.transition(JobPhase.EXECUTING, f"Fast copying {len(rel_files)} files to {dst_root}")
+    rc = _smart_copy_tree(
+        src_root, dst_root, rel_files, used_bytes, q,
+        verify=verify, cancel_event=cancel_event,
+    )
+    if rc == 0:
+        log(f"Fast Clone complete ({len(rel_files)} files copied cleanly).", "success")
+    _finish_clone(rc)
+    return True
+
+
 def run_clone_drive(body: dict, q: queue.Queue):
     """Clone one physical drive directly onto another."""
     src_device   = body.get("srcDevice", "")
@@ -2076,6 +2447,9 @@ def run_clone_drive(body: dict, q: queue.Queue):
     if dst_fp is None:
         return _finish_clone(1, "Destination identity or protection check failed")
 
+    if _try_fast_ventoy_clone(body, q, tracker, _finish_clone):
+        return
+
     if src_bytes and dst_bytes and src_bytes > dst_bytes and not body.get("allowTruncate"):
         cap_ok, cap_msg = validate_device_capacity(src_bytes, dst_bytes, operation="Clone Drive")
         if not cap_ok:
@@ -2083,6 +2457,10 @@ def run_clone_drive(body: dict, q: queue.Queue):
             return _finish_clone(1, cap_msg)
 
     cap_bytes = min(src_bytes, dst_bytes) if (src_bytes and dst_bytes) else (dst_bytes or src_bytes)
+    if body.get("trimTrailing", True):
+        src_probe = (f"\\\\.\\PhysicalDrive{src_device}"
+                     if (IS_WINDOWS and str(src_device).isdigit()) else src_device)
+        cap_bytes = _mbr_trimmed_clone_bytes(src_probe, cap_bytes, src_device, q)
 
     if dry_run:
         plan = [

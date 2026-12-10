@@ -283,6 +283,83 @@ class TestPartitioningAndFormattingPlans(unittest.TestCase):
         self.assertTrue(any(m.get("type") == "log" and "Cloning started" in m.get("text", "") for m in msgs))
         self.assertTrue(any(m.get("type") == "progress" for m in msgs))
 
+    def test_double_buffered_raw_copy_with_defer_head_and_mbr_tail_trim(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "disk_src.bin"
+            dst = Path(td) / "disk_dst.bin"
+            payload = (b"BOOTMBR!" * 512) + (b"DATAPAYLOAD_" * 1500)
+            src.write_bytes(payload)
+            q = queue.Queue()
+            rc, copied, digest = imaging._raw_block_copy(
+                str(src), str(dst), q, cap_bytes=len(payload), block_size=4096,
+                compute_hash=True, label_prefix="Cloning", defer_head=True,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(copied, len(payload))
+            self.assertEqual(dst.read_bytes(), payload)
+            import hashlib
+            self.assertEqual(digest, hashlib.sha256(payload).hexdigest())
+
+            # MBR disk with trailing unallocated space gets trimmed; GPT disk stays full length
+            mbr_img = Path(td) / "mbr.bin"
+            mbr_img.write_bytes(b"\x00" * 1024)
+            q_trim = queue.Queue()
+            with mock.patch("yumi_engine.imaging.IS_WINDOWS", True), \
+                 mock.patch("yumi_engine.imaging._windows_partition_layout", return_value=[(1048576, 1024**3)]):
+                trimmed = imaging._mbr_trimmed_clone_bytes(str(mbr_img), 64 * 1024**3, "7", q_trim)
+            self.assertEqual(trimmed, 1048576 + 1024**3 + 4 * 1024 * 1024)
+
+            gpt_img = Path(td) / "gpt.bin"
+            gpt_img.write_bytes((b"\x00" * 512) + b"EFI PART" + (b"\x00" * 504))
+            with mock.patch("yumi_engine.imaging.IS_WINDOWS", True), \
+                 mock.patch("yumi_engine.imaging._windows_partition_layout", return_value=[(1048576, 1024**3)]):
+                untrimmed = imaging._mbr_trimmed_clone_bytes(str(gpt_img), 64 * 1024**3, "7", q_trim)
+            self.assertEqual(untrimmed, 64 * 1024**3)
+
+    def test_fast_ventoy_clone_copies_used_files_and_verifies_without_raw_disk_copy(self):
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = Path(td) / "src_usb"
+            dst_dir = Path(td) / "dst_usb"
+            (src_dir / "ventoy").mkdir(parents=True)
+            (src_dir / "YUMI" / "Linux-ISOs").mkdir(parents=True)
+            (src_dir / "System Volume Information").mkdir(parents=True)
+            (src_dir / "ventoy" / "ventoy.json").write_text('{"theme":{}}', encoding="utf-8")
+            (src_dir / "YUMI" / "Linux-ISOs" / "alpine.iso").write_bytes(b"ISO_DATA_" * 4096)
+            (src_dir / "System Volume Information" / "skip.bin").write_bytes(b"SKIP_ME")
+            dst_dir.mkdir(parents=True)
+
+            def _fake_prepare(prep_body, prep_q):
+                prep_q.put({"type": "log", "text": "Mock Ventoy installed on destination"})
+                prep_q.put({"type": "done", "rc": 0, "device": str(dst_dir)})
+
+            q = queue.Queue()
+            with mock.patch("yumi_engine.imaging.IS_WINDOWS", True), \
+                 mock.patch("yumi_engine.imaging.is_elevated", return_value=True), \
+                 mock.patch("yumi_engine.imaging._guard_job_target", return_value={"size_bytes": 32 * 1024**3}), \
+                 mock.patch("yumi_engine.imaging._check_target", return_value=(True, "", {})), \
+                 mock.patch("yumi_engine.imaging._windows_disk_identity_by_index", return_value={"serial": "SER_DST", "size_gb": 32.0}), \
+                 mock.patch("yumi_engine.imaging._raw_block_copy") as mock_raw, \
+                 mock.patch("yumi_engine.jobs.run_prepare", side_effect=_fake_prepare):
+                imaging.run_clone_drive({
+                    "srcDevice": "7", "dstDevice": "6",
+                    "srcBytes": 128 * 1024**3, "dstBytes": 32 * 1024**3,
+                    "srcPath": str(src_dir), "srcHasVentoy": True,
+                    "srcFs": "EXFAT", "srcLabel": "YUMI",
+                    "fastClone": True, "verify": True, "expectedSerial": "SER_DST",
+                }, q)
+
+            mock_raw.assert_not_called()
+            self.assertEqual(
+                (dst_dir / "YUMI" / "Linux-ISOs" / "alpine.iso").read_bytes(),
+                (src_dir / "YUMI" / "Linux-ISOs" / "alpine.iso").read_bytes(),
+            )
+            self.assertFalse((dst_dir / "System Volume Information" / "skip.bin").exists())
+            msgs = []
+            while not q.empty():
+                msgs.append(q.get_nowait())
+            done = [m for m in msgs if m.get("type") == "done"]
+            self.assertTrue(done and done[-1].get("rc") == 0)
+
 
 if __name__ == "__main__":
     unittest.main()
