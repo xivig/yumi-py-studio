@@ -1105,26 +1105,35 @@ class ToolsTabMixin:
            cancelable=IS_WINDOWS)
 
     def _pick_destination_drive(self, exclude: dict) -> Optional[dict]:
-        """Modal picker for a second physical drive (the clone destination),
-        listing every drive list_drives() can see except the one already
-        selected as the clone source. Returns the chosen drive dict, or None
-        if cancelled or nothing else is available."""
+        """Modal visual card picker for a second physical drive (clone destination),
+        highlighting USB targets clearly and giving the active selection a high-contrast
+        border, fill, badge, and bottom confirmation strip."""
         exclude_key = (exclude.get("disk_num") if IS_WINDOWS else exclude.get("device")) or ""
-        candidates = []
+        raw_candidates = []
         for d in list_drives(all_drives=True):
             if d.get("error"):
                 continue
             key = (d.get("disk_num") if IS_WINDOWS else d.get("device")) or ""
             if key and key == exclude_key:
                 continue
-            candidates.append(d)
+            raw_candidates.append(d)
 
-        if not candidates:
+        if not raw_candidates:
             messagebox.showwarning(
                 "Clone drive",
                 "No other drives found to clone to. Connect a second drive and try again.",
             )
             return None
+
+        # Sort unblocked removable USB drives first, then unblocked internal/fixed, then protected.
+        paired = [(d, _clone_dest_blocked_reason(d)) for d in raw_candidates]
+        paired.sort(key=lambda item: (
+            bool(item[1]),
+            not bool(item[0].get("removable", False)),
+            str(item[0].get("disk_num") or item[0].get("device") or ""),
+        ))
+        candidates = [p[0] for p in paired]
+        blocked = [p[1] for p in paired]
 
         dlg = Toplevel(self)
         _apply_window_chrome(dlg)
@@ -1133,53 +1142,269 @@ class ToolsTabMixin:
         dlg.resizable(False, False)
         dlg.grab_set()
 
-        tk.Label(dlg, text="Copy onto which drive?\nEverything on the drive you pick will be "
-                           "erased - the whole disk,\n" + ERASE_ALSO + ".",
-                 bg=C["bg"], fg=C["text"], font=UF(10), justify="left").pack(padx=20, pady=(16, 10), anchor="w")
+        src_desc = self._format_drive_label(exclude) if exclude else "Selected source"
 
-        list_frame = tk.Frame(dlg, bg=C["panel"], highlightthickness=1,
-                              highlightbackground=C["border"])
-        list_frame.pack(padx=20, pady=(0, 12), fill="both")
-        lb = Listbox(list_frame, bg=C["panel"], fg=C["text"],
-                     selectbackground=C["accent_soft"], selectforeground=C["text"],
-                     activestyle="none", font=UF(10),
-                     width=60, height=min(8, len(candidates)),
-                     relief="flat", bd=6, highlightthickness=0, exportselection=False)
-        lb.pack(side="left", fill="both", expand=True)
-        sb = styled_scrollbar(list_frame, command=lb.yview)
-        sb.pack(side="right", fill="y")
-        lb.configure(yscrollcommand=sb.set)
+        # ── Top header + danger notice ────────────────────────────────────────
+        hdr_card = tk.Frame(dlg, bg=C["danger_soft"], highlightthickness=1,
+                            highlightbackground=C["danger"])
+        hdr_card.pack(fill="x", padx=scaled(18), pady=(scaled(14), scaled(10)))
+        tk.Frame(hdr_card, bg=C["danger"], width=scaled(4)).pack(side="left", fill="y")
+        hdr_body = tk.Frame(hdr_card, bg=C["danger_soft"])
+        hdr_body.pack(side="left", fill="both", expand=True, padx=scaled(12), pady=scaled(10))
+        hdr_top = tk.Frame(hdr_body, bg=C["danger_soft"])
+        hdr_top.pack(fill="x")
+        tk.Label(hdr_top, text="Copy onto which destination drive?",
+                 bg=C["danger_soft"], fg=C["text"], font=UF(11, "bold"),
+                 anchor="w").pack(side="left")
+        src_pill = tk.Label(hdr_top, text=f"SOURCE: {src_desc[:42]}",
+                            bg=C["panel2"], fg=C["muted"], font=UF(8, "bold"),
+                            padx=scaled(8), pady=scaled(2))
+        src_pill.pack(side="right", padx=(scaled(8), 0))
+        tk.Label(
+            hdr_body,
+            text="Everything on the selected destination drive will be permanently erased — "
+                 "the whole disk, " + ERASE_ALSO + ".",
+            bg=C["danger_soft"], fg=C["muted"], font=UF(9),
+            justify="left", anchor="w", wraplength=scaled(560),
+        ).pack(fill="x", pady=(scaled(3), 0))
 
-        blocked = [_clone_dest_blocked_reason(d) for d in candidates]
-        for i, d in enumerate(candidates):
-            lb.insert("end", self._format_drive_label(d)
-                      + ("   [protected - can't be overwritten]" if blocked[i] else ""))
-            if blocked[i]:
-                lb.itemconfig(i, fg=C["muted"])
+        # ── Scrollable card container ─────────────────────────────────────────
+        list_wrap = tk.Frame(dlg, bg=C["bg"])
+        list_wrap.pack(fill="both", expand=True, padx=scaled(18), pady=(0, scaled(8)))
+
+        row_h_est = scaled(68)
+        vis_h = min(scaled(370), max(scaled(140), len(candidates) * row_h_est + scaled(8)))
+        canvas = tk.Canvas(list_wrap, bg=C["bg"], bd=0, highlightthickness=0,
+                           width=scaled(610), height=vis_h)
+        sb = styled_scrollbar(list_wrap, command=canvas.yview)
+        cards_host = tk.Frame(canvas, bg=C["bg"])
+        win_id = canvas.create_window((0, 0), window=cards_host, anchor="nw")
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        if len(candidates) > 5:
+            sb.pack(side="right", fill="y", padx=(scaled(4), 0))
+
+        def _sync_scroll(_e=None):
+            canvas.configure(scrollregion=canvas.bbox("all"))
+            canvas.itemconfigure(win_id, width=canvas.winfo_width())
+
+        cards_host.bind("<Configure>", _sync_scroll)
+        canvas.bind("<Configure>", _sync_scroll)
+
+        def _on_wheel(ev):
+            if len(candidates) > 5:
+                canvas.yview_scroll(int(-1 * (ev.delta / 120)), "units")
+
+        dlg.bind("<MouseWheel>", _on_wheel)
+
         first_ok = next((i for i, b in enumerate(blocked) if not b), 0)
-        lb.selection_set(first_ok)
-        lb.see(first_ok)
+        sel_idx = {"v": first_ok}
+        card_refs: List[dict] = []
+
+        # Bottom live selection bar + buttons created before callbacks
+        sel_bar = tk.Frame(dlg, bg=C["panel2"], highlightthickness=1,
+                           highlightbackground=C["border"])
+        sel_bar.pack(fill="x", padx=scaled(18), pady=(0, scaled(12)))
+        sel_bar_lbl = tk.Label(
+            sel_bar, text="", bg=C["panel2"], fg=C["text"],
+            font=UF(9, "bold"), anchor="w", justify="left", wraplength=scaled(580),
+        )
+        sel_bar_lbl.pack(fill="x", padx=scaled(12), pady=scaled(8))
+
+        def _drive_meta(d: dict, blk: str):
+            is_rem = bool(d.get("removable", False))
+            is_raw = bool(d.get("unformatted", False))
+            disk_id = (f"Disk {d['disk_num']}" if IS_WINDOWS and d.get("disk_num")
+                       else str(d.get("device") or ""))
+            letters = ", ".join(d.get("letters") or [])
+            title = str(d.get("label") or disk_id or "Drive")
+            if letters and letters not in title:
+                title = f"{letters}  {title}" if title != disk_id else f"{letters} ({disk_id})"
+            fs_txt = str(d.get("fs") or ("RAW" if is_raw else "Unknown"))
+            if is_raw and fs_txt.upper() in ("RAW", ""):
+                fs_txt = "Unformatted / RAW"
+            gb = d.get("total_gb")
+            size_txt = f"{gb:.1f} GB" if isinstance(gb, (int, float)) and gb else ""
+            parts_meta = [p for p in (disk_id, fs_txt, "USB Removable" if is_rem else "Internal / Fixed Disk") if p]
+            if blk:
+                parts_meta.append(blk)
+            elif d.get("has_ventoy") or d.get("has_yumi"):
+                parts_meta.append("YUMI / Ventoy prepared")
+            sub = "  •  ".join(parts_meta)
+
+            if blk:
+                tag_txt, tag_fg, tag_bg = "PROTECTED", C["danger"], C["danger_soft"]
+            elif is_rem and is_raw:
+                tag_txt, tag_fg, tag_bg = "USB • RAW", C["success"], C["success_soft"]
+            elif is_rem:
+                tag_txt, tag_fg, tag_bg = "USB REMOVABLE", C["accent"], C["accent_soft"]
+            else:
+                tag_txt, tag_fg, tag_bg = "FIXED DISK", C["warn"], C["warn_soft"]
+            return title, sub, size_txt, tag_txt, tag_fg, tag_bg, is_rem
+
+        def _render_cards():
+            cur = sel_idx["v"]
+            for i, ref in enumerate(card_refs):
+                is_sel = (i == cur)
+                blk = blocked[i]
+                is_rem = ref["is_rem"]
+                if blk:
+                    bg = C["panel"]
+                    brd = C["danger"] if is_sel else C["border"]
+                    stripe = C["muted"]
+                    bw = 2 if is_sel else 1
+                    ind_txt, ind_fg = "🔒", C["muted"]
+                    sel_badge_txt = ""
+                elif is_sel:
+                    bg = C["accent_soft"] if is_rem else C["danger_soft"]
+                    brd = C["accent"] if is_rem else C["danger"]
+                    stripe = brd
+                    bw = 2
+                    ind_txt, ind_fg = "●", brd
+                    sel_badge_txt = "✓ SELECTED TARGET"
+                else:
+                    bg = C["panel"]
+                    brd = C["border"]
+                    stripe = C["success"] if is_rem else C["warn"]
+                    bw = 1
+                    ind_txt, ind_fg = "○", C["muted"]
+                    sel_badge_txt = ""
+
+                ref["card"].configure(bg=bg, highlightbackground=brd, highlightthickness=bw)
+                ref["stripe"].configure(bg=stripe)
+                ref["body"].configure(bg=bg)
+                ref["top"].configure(bg=bg)
+                ref["ind"].configure(text=ind_txt, fg=ind_fg, bg=bg)
+                ref["title"].configure(bg=bg, fg=(C["muted"] if blk else C["text"]))
+                ref["size"].configure(bg=bg, fg=(brd if is_sel else (C["muted"] if blk else C["text"])))
+                ref["sub"].configure(bg=bg, fg=(C["text"] if (is_sel and not blk) else C["muted"]))
+                if sel_badge_txt:
+                    ref["sel_pill"].configure(
+                        text=sel_badge_txt,
+                        bg=brd,
+                        fg=("#ffffff" if THEME == "light" else "#081220"),
+                    )
+                    if not ref["sel_pill"].winfo_manager():
+                        ref["sel_pill"].pack(side="right", padx=(scaled(6), 0))
+                else:
+                    ref["sel_pill"].pack_forget()
+
+            d_cur = candidates[cur]
+            blk_cur = blocked[cur]
+            t_cur = card_refs[cur]["title_txt"]
+            sz_cur = card_refs[cur]["size_txt"]
+            if blk_cur:
+                sel_bar.configure(bg=C["danger_soft"], highlightbackground=C["danger"])
+                sel_bar_lbl.configure(
+                    bg=C["danger_soft"], fg=C["danger"],
+                    text=f"Blocked: {t_cur} ({sz_cur}) cannot be overwritten — {blk_cur}",
+                )
+            elif d_cur.get("removable", False):
+                sel_bar.configure(bg=C["accent_soft"], highlightbackground=C["accent"])
+                sel_bar_lbl.configure(
+                    bg=C["accent_soft"], fg=C["text"],
+                    text=f"✓ Target ready: {t_cur} ({sz_cur}) — USB removable drive will be erased and overwritten.",
+                )
+            else:
+                sel_bar.configure(bg=C["warn_soft"], highlightbackground=C["warn"])
+                sel_bar_lbl.configure(
+                    bg=C["warn_soft"], fg=C["warn"],
+                    text=f"⚠ Caution: {t_cur} ({sz_cur}) is a FIXED / INTERNAL disk — verify carefully before continuing!",
+                )
+
+            # Scroll selected card into view cleanly
+            try:
+                dlg.update_idletasks()
+                c_h = max(1, cards_host.winfo_height())
+                y0 = card_refs[cur]["card"].winfo_y()
+                y1 = y0 + card_refs[cur]["card"].winfo_height()
+                top_f, bot_f = canvas.yview()
+                if y0 < top_f * c_h:
+                    canvas.yview_moveto(y0 / c_h)
+                elif y1 > bot_f * c_h:
+                    canvas.yview_moveto(max(0.0, (y1 - canvas.winfo_height()) / c_h))
+            except Exception:
+                ignored()
+
+        def _select(idx: int):
+            if 0 <= idx < len(candidates):
+                sel_idx["v"] = idx
+                _render_cards()
 
         result = {"drive": None}
 
         def _ok(event=None):
-            sel = lb.curselection()
-            if not sel:
+            i = sel_idx["v"]
+            if blocked[i]:
+                messagebox.showwarning("Protected drive", blocked[i], parent=dlg)
                 return
-            if blocked[sel[0]]:
-                messagebox.showwarning("Protected drive", blocked[sel[0]], parent=dlg)
-                return              # keep the picker open
-            result["drive"] = candidates[sel[0]]
+            result["drive"] = candidates[i]
             dlg.destroy()
 
         def _cancel(event=None):
             dlg.destroy()
 
-        btn_row = tk.Frame(dlg, bg=C["bg"])
-        btn_row.pack(fill="x", padx=20, pady=(0, 16))
-        styled_button(btn_row, "Select", _ok, danger=True).pack(side="right")
-        styled_button(btn_row, "Cancel", _cancel).pack(side="right", padx=(0, 8))
+        for i, d in enumerate(candidates):
+            title_txt, sub_txt, size_txt, tag_txt, tag_fg, tag_bg, is_rem = _drive_meta(d, blocked[i])
+            card = tk.Frame(cards_host, bg=C["panel"], highlightthickness=1,
+                            highlightbackground=C["border"],
+                            cursor=("arrow" if blocked[i] else "hand2"))
+            card.pack(fill="x", pady=scaled(4))
 
+            stripe = tk.Frame(card, bg=C["border"], width=scaled(5))
+            stripe.pack(side="left", fill="y")
+
+            body = tk.Frame(card, bg=C["panel"])
+            body.pack(side="left", fill="both", expand=True, padx=scaled(12), pady=scaled(8))
+
+            top = tk.Frame(body, bg=C["panel"])
+            top.pack(fill="x")
+
+            ind = tk.Label(top, text="○", bg=C["panel"], fg=C["muted"], font=UF(11, "bold"))
+            ind.pack(side="left", padx=(0, scaled(8)))
+
+            title_lbl = tk.Label(top, text=title_txt, bg=C["panel"], fg=C["text"],
+                                 font=UF(10, "bold"), anchor="w")
+            title_lbl.pack(side="left")
+
+            type_pill = tk.Label(top, text=tag_txt, bg=tag_bg, fg=tag_fg,
+                                 font=UF(7, "bold"), padx=scaled(7), pady=scaled(2))
+            type_pill.pack(side="left", padx=(scaled(10), 0))
+
+            size_lbl = tk.Label(top, text=size_txt, bg=C["panel"], fg=C["text"],
+                                font=UF(10, "bold"), anchor="e")
+            size_lbl.pack(side="right")
+
+            sel_pill = tk.Label(top, text="✓ SELECTED TARGET", bg=C["accent"], fg="#ffffff",
+                                font=UF(7, "bold"), padx=scaled(7), pady=scaled(2))
+
+            sub_lbl = tk.Label(body, text=sub_txt, bg=C["panel"], fg=C["muted"],
+                               font=UF(8), anchor="w", justify="left")
+            sub_lbl.pack(fill="x", padx=(scaled(20), 0), pady=(scaled(2), 0))
+
+            for w in (card, stripe, body, top, ind, title_lbl, type_pill, size_lbl, sel_pill, sub_lbl):
+                w.bind("<Button-1>", lambda _e, idx=i: _select(idx))
+                if not blocked[i]:
+                    w.bind("<Double-Button-1>", lambda _e, idx=i: (_select(idx), _ok()))
+
+            card_refs.append({
+                "card": card, "stripe": stripe, "body": body, "top": top,
+                "ind": ind, "title": title_lbl, "size": size_lbl,
+                "sub": sub_lbl, "sel_pill": sel_pill,
+                "is_rem": is_rem, "title_txt": title_txt, "size_txt": size_txt,
+            })
+
+        _render_cards()
+
+        btn_row = tk.Frame(dlg, bg=C["bg"])
+        btn_row.pack(fill="x", padx=scaled(18), pady=(0, scaled(16)))
+        ok_btn = styled_button(btn_row, "Select Destination Drive", _ok, danger=True, bold=True)
+        ok_btn.pack(side="right")
+        styled_button(btn_row, "Cancel", _cancel).pack(side="right", padx=(0, scaled(8)))
+        dlg._confirm_picker = _ok
+
+        dlg.bind("<Up>", lambda _e: _select(max(0, sel_idx["v"] - 1)))
+        dlg.bind("<Down>", lambda _e: _select(min(len(candidates) - 1, sel_idx["v"] + 1)))
         dlg.bind("<Return>", _ok)
         dlg.bind("<Escape>", _cancel)
         dlg.wait_window()

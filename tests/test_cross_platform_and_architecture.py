@@ -174,6 +174,46 @@ class TestRefactoredArchitectureAndHeadlessTkSmoke(unittest.TestCase):
                 self.assertGreater(app.winfo_reqheight(), 200)
                 app.destroy()
 
+    def test_destination_drive_picker_prioritizes_usb_and_selects_card(self):
+        try:
+            import tkinter as tk
+            probe = tk.Tk()
+            probe.withdraw()
+            probe.destroy()
+        except Exception as exc:
+            self.skipTest(f"Tk display unavailable in this environment: {exc}")
+
+        fixed_drv = {
+            "disk_num": "0", "device": "D:", "letters": ["D:"], "label": "D:",
+            "fs": "NTFS", "total_gb": 3726.0, "removable": False, "unformatted": False,
+        }
+        usb_drv = {
+            "disk_num": "6", "device": r"\\.\PhysicalDrive6", "letters": [], "label": "Disk 6",
+            "fs": "RAW", "total_gb": 57.8, "removable": True, "unformatted": True,
+        }
+        src_drv = {
+            "disk_num": "7", "device": r"\\.\PhysicalDrive7", "letters": ["E:"], "label": "YUMI",
+            "fs": "EXFAT", "total_gb": 57.8, "removable": True, "unformatted": False,
+        }
+        with mock.patch.dict(os.environ, {"YUMI_TEST_NO_WIZARD": "1"}), \
+             mock.patch("yumi.ui.main_window.list_drives", return_value=[]), \
+             mock.patch("yumi.ui.tabs.tools_tab.list_drives", return_value=[fixed_drv, src_drv, usb_drv]), \
+             mock.patch("yumi.ui.tabs.tools_tab._clone_dest_blocked_reason", return_value=""):
+            app = yumi.ui.main_window.YumiApp()
+            app.withdraw()
+            def _confirm_modal():
+                for w in app.winfo_children():
+                    if isinstance(w, tk.Toplevel):
+                        if hasattr(w, "_confirm_picker"):
+                            w._confirm_picker()
+                        else:
+                            w.destroy()
+            app.after(60, _confirm_modal)
+            chosen = app._pick_destination_drive(src_drv)
+            app.destroy()
+        self.assertIsNotNone(chosen)
+        self.assertEqual(chosen["disk_num"], "6")
+
 
 if __name__ == "__main__":
     unittest.main()
