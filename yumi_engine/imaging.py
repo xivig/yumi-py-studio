@@ -3200,6 +3200,190 @@ def _build_win32_create_disk_and_layout_ex(
     return create_buf, hdr + bytes(parts_buf)
 
 
+def _patch_gpt_append_tail_partition(
+    primary_hdr: bytes,
+    entries_buf: bytes,
+    tail_lba0: int,
+    tail_lba1: int,
+    kind: str,
+    label: str = "EFI system partition",
+) -> dict:
+    """Append a 2nd GPT partition into slot 1 while preserving Partition 1 intact."""
+    if len(primary_hdr) < 512 or primary_hdr[0:8] != b"EFI PART":
+        raise ValueError("Invalid primary GPT header")
+    _, rev, hdr_sz, _, _, my_lba, alt_lba, first_u, last_u, disk_guid_b, ent_lba, num_ent, ent_sz, _ = struct.unpack_from(
+        "<8sIIIIQQQQ16sQIII", primary_hdr, 0
+    )
+    if tail_lba1 > last_u or tail_lba0 < first_u or tail_lba1 < tail_lba0:
+        raise ValueError(f"Tail LBA range {tail_lba0}..{tail_lba1} out of usable GPT bounds {first_u}..{last_u}")
+
+    ent_arr = bytearray(entries_buf)
+    t_guid = _GPT_EFI_TYPE_GUID if kind == "efi" else _GPT_BASIC_DATA_GUID
+    u_guid = uuid.uuid4()
+    name_b = label.encode("utf-16-le")[:72].ljust(72, b"\x00")
+    off = ent_sz  # slot 1
+    ent_arr[off:off + 128] = struct.pack(
+        "<16s16sQQQ72s",
+        t_guid.bytes_le, u_guid.bytes_le, int(tail_lba0), int(tail_lba1), 0, name_b,
+    )
+    new_entries = bytes(ent_arr)
+    new_ecrc = zlib.crc32(new_entries) & 0xFFFFFFFF
+    ent_sectors = (num_ent * ent_sz + 511) // 512
+
+    def _rebuild(m_lba: int, a_lba: int, e_lba: int) -> bytes:
+        h0 = struct.pack(
+            "<8sIIIIQQQQ16sQIII",
+            b"EFI PART", rev, hdr_sz, 0, 0,
+            m_lba, a_lba, first_u, last_u,
+            disk_guid_b, e_lba, num_ent, ent_sz, new_ecrc,
+        )
+        hc = zlib.crc32(h0[:hdr_sz]) & 0xFFFFFFFF
+        return (h0[:16] + struct.pack("<I", hc) + h0[20:]).ljust(512, b"\x00")
+
+    return {
+        "entries": new_entries,
+        "primary_hdr": _rebuild(my_lba, alt_lba, ent_lba),
+        "primary_hdr_offset": int(my_lba) * 512,
+        "primary_entries_offset": int(ent_lba) * 512,
+        "backup_hdr": _rebuild(alt_lba, my_lba, alt_lba - ent_sectors),
+        "backup_hdr_offset": int(alt_lba) * 512,
+        "backup_entries_offset": int(alt_lba - ent_sectors) * 512,
+    }
+
+
+def _patch_mbr_append_tail_partition(
+    mbr_sector: bytes,
+    tail_lba0: int,
+    tail_sectors: int,
+    ptype: int,
+) -> bytes:
+    """Write slot 1 (2nd primary partition) into an existing 512B MBR sector untouched at slot 0."""
+    if len(mbr_sector) < 512 or mbr_sector[510:512] != b"\x55\xAA":
+        raise ValueError("Invalid MBR sector")
+    buf = bytearray(mbr_sector[:512])
+    buf[462:478] = struct.pack(
+        "<B3BB3BII",
+        0x00, 0xFE, 0xFF, 0xFF, ptype & 0xFF, 0xFE, 0xFF, 0xFF,
+        min(0xFFFFFFFF, int(tail_lba0)),
+        min(0xFFFFFFFF, int(tail_sectors)),
+    )
+    return bytes(buf)
+
+
+def _append_windows_tail_partition(
+    src_device: str,
+    dst_device: str,
+    dst_letters: List[str],
+    dst_removable: bool,
+    aux_fat: Tuple[int, int, str],
+    q: queue.Queue,
+    mounted_letter: str = "",
+) -> bool:
+    """Append the <=512 MB auxiliary partition after Partition 1 cleanly via Win32 raw handles.
+
+    Runs *after* Partition 1 has been created, formatted, and populated by diskpart so
+    Microsoft VDS never rejects a 2nd partition on removable USB flash drives.
+    """
+    log = lambda m, t="log": q.put({"type": t, "text": m})
+    aux_start, aux_len, aux_kind = aux_fat
+    letters = list(dst_letters or [])
+    if mounted_letter:
+        ml = mounted_letter.rstrip("\\/")
+        if ml and ml not in letters:
+            letters.insert(0, ml)
+
+    dst_phys = f"\\\\.\\PhysicalDrive{dst_device}"
+    src_phys = f"\\\\.\\PhysicalDrive{src_device}"
+    token = _prepare_disk_for_raw_write(dst_device, letters, dst_removable, q)
+    try:
+        with _Win32RawHandle(dst_phys, writable=True) as hd:
+            disk_bytes = _handle_query_length(hd) or 0
+            total_sectors = disk_bytes // 512
+            if total_sectors < 4096:
+                log("Destination disk too small to append boot partition.", "warn")
+                return False
+
+            align = 2048
+            aux_sectors = ((max(align, (aux_len + 511) // 512) + align - 1) // align) * align
+
+            hd.seek(512)
+            p_hdr = hd.read(512)
+            is_gpt = len(p_hdr) == 512 and p_hdr[0:8] == b"EFI PART"
+
+            if is_gpt:
+                ent_lba, num_ent, ent_sz = struct.unpack_from("<QII", p_hdr, 72)
+                last_usable = struct.unpack_from("<Q", p_hdr, 48)[0]
+                hd.seek(ent_lba * 512)
+                ent_bytes = hd.read(num_ent * ent_sz)
+                p1_last_lba = struct.unpack_from("<Q", ent_bytes, 40)[0]
+                tail_lba0 = ((p1_last_lba + 1 + align - 1) // align) * align
+                tail_lba1 = tail_lba0 + aux_sectors - 1
+                if tail_lba1 > last_usable:
+                    log("Insufficient trailing space on destination for EFI partition.", "warn")
+                    return False
+                copy_len = min(aux_len, (tail_lba1 - tail_lba0 + 1) * 512)
+                log(f"Copying {copy_len / (1024**2):.1f} MB {aux_kind.upper()} boot partition after data volume ...")
+                with _open_copy_endpoint(src_phys, writable=False) as rf:
+                    rf.seek(aux_start)
+                    hd.seek(tail_lba0 * 512)
+                    rem = copy_len
+                    while rem > 0:
+                        chunk = rf.read(min(4 * 1024 * 1024, rem))
+                        if not chunk:
+                            break
+                        if len(chunk) % 512:
+                            chunk = chunk + b"\x00" * (512 - (len(chunk) % 512))
+                        hd.write(chunk)
+                        rem -= len(chunk)
+                patched = _patch_gpt_append_tail_partition(
+                    p_hdr, ent_bytes, tail_lba0, tail_lba1, aux_kind,
+                    "EFI system partition" if aux_kind == "efi" else "FAT boot partition",
+                )
+                hd.seek(patched["backup_entries_offset"])
+                hd.write(patched["entries"])
+                hd.seek(patched["backup_hdr_offset"])
+                hd.write(patched["backup_hdr"])
+                hd.seek(patched["primary_entries_offset"])
+                hd.write(patched["entries"])
+                hd.seek(patched["primary_hdr_offset"])
+                hd.write(patched["primary_hdr"])
+            else:
+                hd.seek(0)
+                mbr = hd.read(512)
+                p1_lba, p1_sec = struct.unpack_from("<II", mbr, 454)
+                tail_lba0 = ((p1_lba + p1_sec + align - 1) // align) * align
+                if tail_lba0 + aux_sectors > total_sectors - 1:
+                    log("Insufficient trailing space on destination for boot partition.", "warn")
+                    return False
+                copy_len = min(aux_len, aux_sectors * 512)
+                log(f"Copying {copy_len / (1024**2):.1f} MB {aux_kind.upper()} boot partition after data volume ...")
+                with _open_copy_endpoint(src_phys, writable=False) as rf:
+                    rf.seek(aux_start)
+                    hd.seek(tail_lba0 * 512)
+                    rem = copy_len
+                    while rem > 0:
+                        chunk = rf.read(min(4 * 1024 * 1024, rem))
+                        if not chunk:
+                            break
+                        if len(chunk) % 512:
+                            chunk = chunk + b"\x00" * (512 - (len(chunk) % 512))
+                        hd.write(chunk)
+                        rem -= len(chunk)
+                ptype = 0xEF if aux_kind == "efi" else 0x0C
+                new_mbr = _patch_mbr_append_tail_partition(mbr, tail_lba0, aux_sectors, ptype)
+                hd.seek(0)
+                hd.write(new_mbr)
+
+            hd.flush()
+            hd.ioctl(_IOCTL_DISK_UPDATE_PROPERTIES)
+        return True
+    except Exception as exc:
+        log(f"Could not append auxiliary boot partition: {exc}", "warn")
+        return False
+    finally:
+        _release_disk_after_raw_write(token, q)
+
+
 def _create_windows_two_partition_fast_clone_layout(
     src_device: str,
     dst_device: str,
@@ -3607,71 +3791,69 @@ def _try_fast_ventoy_clone(body: dict, q: queue.Queue, tracker: JobTracker,
             if pre_lock is not None:
                 pre_lock.close()
 
-        main_part_num = 1
+        # Strategy for Windows removable disks: create & format ONLY Partition 1 (main
+        # data volume) while leaving unallocated space at the end if aux_fat is present.
+        # That keeps DiskPart / VDS strictly single-partition (eliminating 0x8004255B and
+        # 0x8004255C errors on removable USB sticks). After copying files cleanly, we
+        # append the <=512 MB EFI/FAT partition at the tail via raw GPT/MBR patch.
+        use_gpt = False
+        main_size_clause = f" size={fat32_cap_mb}" if fat32_cap_mb else ""
         if aux_fat is not None:
-            aux_start, aux_len, _aux_kind = aux_fat
+            aux_start, aux_len, aux_kind = aux_fat
             aux_mb = max(1, (aux_len + 1024 * 1024 - 1) // (1024 * 1024))
             dst_mb = (dst_bytes // (1024 * 1024)) if dst_bytes else 0
-            main_part = max(parts, key=lambda p: p[1]) if parts else (0, 0)
-            main_start = main_part[0]
-            aux_first = aux_start < main_start
-            if not (aux_first or dst_mb > aux_mb + 32):
+            if dst_mb > aux_mb + 48:
+                main_mb = min(fat32_cap_mb, dst_mb - aux_mb - 8) if fat32_cap_mb else (dst_mb - aux_mb - 8)
+                main_size_clause = f" size={main_mb}"
+                use_gpt = (disk_style == "gpt" and aux_kind == "efi")
+            else:
                 aux_fat = None
 
-        if aux_fat is not None:
-            dst_rem = bool(body.get("dstRemovable", True))
-            pair = _create_windows_two_partition_fast_clone_layout(
-                src_device, str(dst_device), dst_letters, dst_rem,
-                disk_style, aux_fat, aux_first, prep_fs, fat32_cap_mb, q,
-            )
-            if pair is None:
-                _finish_clone(1, f"Could not partition Disk {dst_device} for file-only clone.")
-                return True
-            _aux_part_num, main_part_num = pair
-        else:
-            create_lines = [
-                f"sel disk {dst_device}",
-                "clean",
-                "convert mbr",
-                "create partition primary" + (f" size={fat32_cap_mb}" if fat32_cap_mb else ""),
-                "active",
-                "exit",
-            ]
-            rc_fmt = _run_diskpart_lines(create_lines, q)
-            if rc_fmt != 0:
-                _finish_clone(1, f"Could not partition Disk {dst_device} for file-only clone.")
-                return True
-            _wait_for_disk_volume(dst_device)
+        create_lines = [
+            f"sel disk {dst_device}",
+            "clean",
+            "convert gpt" if use_gpt else "convert mbr",
+            f"create partition primary{main_size_clause}",
+        ]
+        if not use_gpt:
+            create_lines.append("active")
+        create_lines.append("exit")
+
+        rc_fmt = _run_diskpart_lines(create_lines, q)
+        if rc_fmt != 0:
+            _finish_clone(1, f"Could not partition Disk {dst_device} for file-only clone.")
+            return True
+        _wait_for_disk_volume(dst_device)
 
         dst_ch = re.sub(r"[^A-Za-z]", "", str(dst_letters[0]))[:1].upper() if dst_letters else ""
         assign_line = f"assign letter={dst_ch}" if dst_ch else "assign"
         dp_fs = "fat32" if prep_fs == "FAT32" else prep_fs.lower()
-        format_lines = (["rescan"] if aux_fat is not None else []) + [
+        format_lines = [
             f"sel disk {dst_device}",
-            f"sel partition {main_part_num}",
+            "sel partition 1",
             f'format fs={dp_fs} quick label="{prep_label}"',
             assign_line,
             "exit",
         ]
         rc_fmt = _run_diskpart_lines(format_lines, q)
-        if rc_fmt != 0 and aux_fat is not None:
-            log("DiskPart partition format failed on removable disk - retrying via PowerShell Format-Volume ...", "warn")
-            if _win_ps_format_partition(dst_device, main_part_num, prep_fs, prep_label, q):
+        if rc_fmt != 0:
+            log("DiskPart partition format failed - retrying via PowerShell Format-Volume ...", "warn")
+            if _win_ps_format_partition(dst_device, 1, prep_fs, prep_label, q):
                 rc_fmt = 0
                 dst_ch = ""
         if rc_fmt != 0:
             _finish_clone(1, f"Could not quick-format Disk {dst_device} as {prep_fs}.")
             return True
-        assigned = f"{dst_ch}:" if dst_ch else _win_disk_drive_letter(dst_device, part_num=main_part_num)
-        if assigned and disk_style != "gpt":
+        assigned = f"{dst_ch}:" if dst_ch else _win_disk_drive_letter(dst_device, part_num=1)
+        if assigned and not use_gpt:
             _copy_mbr_bootcode_if_bios(src_device, str(dst_device), src_root, assigned, q)
         for _ in range(10):
-            cand = assigned or _win_disk_drive_letter(dst_device, part_num=main_part_num)
+            cand = assigned or _win_disk_drive_letter(dst_device, part_num=1)
             if cand:
                 dst_root = drive_root(f"{cand}\\")
                 if dst_root is not None and dst_root.is_dir():
                     break
-            live_let = _win_disk_drive_letter(dst_device, part_num=main_part_num)
+            live_let = _win_disk_drive_letter(dst_device, part_num=1)
             if live_let and live_let != cand:
                 dst_root = drive_root(f"{live_let}\\")
                 if dst_root is not None and dst_root.is_dir():
@@ -3756,6 +3938,14 @@ def _try_fast_ventoy_clone(body: dict, q: queue.Queue, tracker: JobTracker,
         src_root, dst_root, rel_files, used_bytes, q,
         verify=verify, cancel_event=cancel_event,
     )
+    if rc == 0 and aux_fat is not None and IS_WINDOWS and str(dst_device).isdigit():
+        dst_rem = bool(body.get("dstRemovable", True))
+        dst_letters_cur = [l for l in (body.get("dstLetters") or []) if l]
+        mounted_l = str(dst_root).rstrip("\\/")
+        if not _append_windows_tail_partition(
+            src_device, str(dst_device), dst_letters_cur, dst_rem, aux_fat, q, mounted_letter=mounted_l,
+        ):
+            log("Main files cloned & verified, though auxiliary boot partition could not be appended.", "warn")
     if rc == 0:
         log(f"Fast Clone complete ({len(rel_files)} files copied cleanly, skipped empty disk space).", "success")
     _finish_clone(rc)

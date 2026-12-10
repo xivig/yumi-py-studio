@@ -474,7 +474,7 @@ class TestPartitioningAndFormattingPlans(unittest.TestCase):
                  mock.patch("yumi_engine.imaging._guard_job_target", return_value={"size_bytes": 58 * 1024**3}), \
                  mock.patch("yumi_engine.imaging._windows_partition_layout", return_value=rufus_parts), \
                  mock.patch("yumi_engine.imaging._inspect_source_partitions", return_value=part_info), \
-                 mock.patch("yumi_engine.imaging._create_windows_two_partition_fast_clone_layout", return_value=(2, 1)) as mock_two_part, \
+                 mock.patch("yumi_engine.imaging._append_windows_tail_partition", return_value=True) as mock_append, \
                  mock.patch("yumi_engine.imaging._check_target", return_value=(True, "", {})), \
                  mock.patch("yumi_engine.imaging._windows_disk_identity_by_index", return_value={"serial": "SER6", "size_gb": 57.8}), \
                  mock.patch("yumi_engine.imaging._diskpart_clear_readonly", return_value=0), \
@@ -493,7 +493,7 @@ class TestPartitioningAndFormattingPlans(unittest.TestCase):
                 }, q)
 
             mock_raw.assert_not_called()
-            mock_two_part.assert_called_once()
+            mock_append.assert_called_once()
             self.assertEqual((dst_dir / "boot.dat").read_bytes(), (src_dir / "boot.dat").read_bytes())
 
             # Multi-OS (>512 MB second partition) must still safely require sector-by-sector clone
@@ -544,6 +544,23 @@ class TestPartitioningAndFormattingPlans(unittest.TestCase):
         parsed_gpt = imaging.drives._parse_drive_layout_ex(lbuf_gpt) if hasattr(imaging, "drives") else __import__("yumi_engine.drives", fromlist=["_parse_drive_layout_ex"])._parse_drive_layout_ex(lbuf_gpt)
         self.assertEqual(parsed_gpt["style"], 1)
         self.assertEqual(len(parsed_gpt["partitions"]), 2)
+
+        # Verify tail GPT & MBR partition patchers preserve partition 1 and append slot 1
+        gpt_single = imaging._build_gpt_layout_blobs(
+            total_sectors, [(2048, 200000, "data", "Basic data partition")]
+        )
+        patched_gpt = imaging._patch_gpt_append_tail_partition(
+            gpt_single["primary_hdr"], gpt_single["entries"],
+            200704, 200704 + 260 * 2048 - 1, "efi", "EFI system partition",
+        )
+        self.assertEqual(patched_gpt["entries"][:128], gpt_single["entries"][:128])
+        self.assertEqual(struct.unpack_from("<Q", patched_gpt["entries"], 128 + 32)[0], 200704)
+        self.assertEqual(patched_gpt["backup_hdr"][:8], b"EFI PART")
+
+        mbr_single = imaging._build_mbr_layout_blob(total_sectors, [(2048, 100000, 0x07, True)])
+        patched_mbr = imaging._patch_mbr_append_tail_partition(mbr_single, 102400, 2048, 0xEF)
+        self.assertEqual(patched_mbr[:462], mbr_single[:462])
+        self.assertEqual(patched_mbr[466], 0xEF)
         cbuf_mbr, lbuf_mbr = imaging._build_win32_create_disk_and_layout_ex(
             total_sectors, False,
             [(2048, 100000, 0x07, True), (102048, 2048, 0xEF, False)],
