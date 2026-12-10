@@ -122,6 +122,46 @@ class TestQemuDownloadIntegrity(unittest.TestCase):
         with self.assertRaises(fetch_qemu.IntegrityError):
             fetch_qemu.validate_qemu_zip_archive(evil_bat_zip)
 
+        # Even known upstream helper names must be rejected if misplaced inside
+        # qemu-windows/ or anywhere outside their exact PortableEMU/ bundle root.
+        for bad_rel in (
+            "PortableEMU/qemu-windows/run-emu.cmd",
+            "PortableEMU/qemu-windows/UsbDriveInfo.exe",
+            "PortableEMU/other.cmd",
+        ):
+            bad_zip = self.root / f"misplaced_{Path(bad_rel).name}.zip"
+            _build_zip(bad_zip, {
+                "PortableEMU/qemu-windows/qemu-system-x86_64.exe": b"MZ",
+                bad_rel: b"BAD",
+            })
+            with self.assertRaises(fetch_qemu.IntegrityError):
+                fetch_qemu.validate_qemu_zip_archive(bad_zip)
+
+    def test_official_portableemu_bundle_helpers_allowed_at_root_and_skipped_on_extract(self):
+        zip_path = self.root / "official.zip"
+        sha = _build_zip(zip_path, {
+            "PortableEMU/run-emu.cmd": b"@echo off\r\n",
+            "PortableEMU/UsbDriveInfo.exe": b"MZ_HELPER",
+            "PortableEMU/launch.sh": b"#!/bin/sh\n",
+            "PortableEMU/firmware/edk2-x86_64-code.fd": b"OVMF",
+            "PortableEMU/qemu-windows/qemu-system-x86_64.exe": b"MZ_QEMU",
+            "PortableEMU/qemu-windows/qemu-img.exe": b"MZ_IMG",
+        })
+        extract_dir = self.root / "extract_check"
+        fetch_qemu._extract_validated_zip(zip_path, extract_dir)
+        self.assertTrue((extract_dir / "PortableEMU" / "qemu-windows" / "qemu-system-x86_64.exe").is_file())
+        self.assertFalse((extract_dir / "PortableEMU" / "run-emu.cmd").exists())
+        self.assertFalse((extract_dir / "PortableEMU" / "UsbDriveInfo.exe").exists())
+
+        raw = zip_path.read_bytes()
+        target = self.root / "dest_official"
+        with mock.patch("fetch_qemu.urllib.request.urlopen", return_value=_fake_http_response(raw)), \
+             mock.patch("fetch_qemu.verify_authenticode_signature", return_value=(True, "NotSigned", "")):
+            exe = fetch_qemu.install_portableemu(target, url="https://example.invalid/qemu.zip", expected_sha256=sha)
+        self.assertTrue(exe.is_file())
+        self.assertFalse((target / "PortableEMU" / "run-emu.cmd").exists())
+        self.assertFalse((target / "PortableEMU" / "UsbDriveInfo.exe").exists())
+
     def test_max_download_size_and_atomic_rollback(self):
         # Test max download size guard
         big = b"A" * 2048

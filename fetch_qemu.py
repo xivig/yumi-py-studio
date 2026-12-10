@@ -54,6 +54,15 @@ DISALLOWED_ARCHIVE_EXTS = frozenset({
     ".pif", ".hta", ".cpl", ".reg", ".com", ".lnk",
 })
 
+# Top-level helper files shipped in the upstream PortableEMU bundle outside
+# qemu-windows/. Recognized so the official PortableEMU-qemu-windows.zip passes
+# validation while scripts/unexpected executables anywhere else (and all of them
+# inside qemu-windows/) remain rejected.
+ALLOWED_BUNDLE_HELPER_PATHS = frozenset({
+    "portableemu/run-emu.cmd",
+    "portableemu/usbdriveinfo.exe",
+})
+
 _SHA256_RE = re.compile(r"\b([0-9a-fA-F]{64})\b")
 
 
@@ -196,6 +205,7 @@ def validate_qemu_zip_archive(
     *,
     required_exe: str = "qemu-system-x86_64.exe",
     allowed_exes: frozenset[str] = ALLOWED_QEMU_EXES,
+    allowed_bundle_helpers: frozenset[str] = ALLOWED_BUNDLE_HELPER_PATHS,
     max_uncompressed_bytes: int = MAX_UNCOMPRESSED_BYTES,
 ) -> list[zipfile.ZipInfo]:
     """Inspect *zip_path* members BEFORE extraction, rejecting path traversal,
@@ -242,9 +252,11 @@ def validate_qemu_zip_archive(
                     )
                 base_lower = PurePosixPath(name).name.lower()
                 ext = Path(base_lower).suffix
-                if ext in DISALLOWED_ARCHIVE_EXTS:
+                rel_lower = posixpath.normpath(name).lower()
+                is_known_bundle_helper = rel_lower in allowed_bundle_helpers
+                if ext in DISALLOWED_ARCHIVE_EXTS and not is_known_bundle_helper:
                     raise IntegrityError(f"Unexpected script/installer file in QEMU archive: {name!r}")
-                if ext == ".exe" and base_lower not in allowed_exes:
+                if ext == ".exe" and base_lower not in allowed_exes and not is_known_bundle_helper:
                     raise IntegrityError(f"Unexpected executable in QEMU archive: {name!r}")
                 if base_lower == required_exe.lower():
                     saw_required = True
@@ -260,13 +272,17 @@ def _extract_validated_zip(zip_path: Path, extract_dir: Path) -> None:
     extract_dir.mkdir(parents=True, exist_ok=True)
     root_resolved = extract_dir.resolve()
     with zipfile.ZipFile(zip_path) as zf:
+        extract_members: list[zipfile.ZipInfo] = []
         for info in zf.infolist():
             target = (extract_dir / info.filename).resolve()
             try:
                 target.relative_to(root_resolved)
             except ValueError as exc:
                 raise IntegrityError(f"Archive path escapes extraction directory: {info.filename!r}") from exc
-        zf.extractall(extract_dir)
+            if not info.is_dir() and posixpath.normpath(info.filename).lower() in ALLOWED_BUNDLE_HELPER_PATHS:
+                continue
+            extract_members.append(info)
+        zf.extractall(extract_dir, members=extract_members)
 
 
 def atomic_install_dir(src_dir: Path, dest: Path, required_file: str = "qemu-system-x86_64.exe") -> Path:
