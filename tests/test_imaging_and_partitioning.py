@@ -237,6 +237,52 @@ class TestPartitioningAndFormattingPlans(unittest.TestCase):
         self.assertTrue(done)
         self.assertEqual(done[-1].get("rc"), 1)
 
+    def test_drive_lock_marker_ignores_raw_volume_winerror_1005(self):
+        from yumi_engine import drives
+        err_1005 = OSError(22, "The volume does not contain a recognized file system.")
+        err_1005.winerror = 1005
+        with mock.patch("yumi_engine.drives.os.scandir", side_effect=err_1005), \
+             mock.patch("yumi_engine.drives.ignored") as mock_ign:
+            self.assertIsNone(drives._drive_lock_marker_name("F:\\"))
+        mock_ign.assert_not_called()
+
+    def test_wmi_fallback_handle_and_raw_block_copy_emit_logs(self):
+        fake_h = mock.MagicMock()
+        q = queue.Queue()
+        with mock.patch("yumi_engine.imaging._Win32RawHandle", return_value=fake_h), \
+             mock.patch("yumi_engine.imaging._handle_query_identity", return_value=None), \
+             mock.patch("yumi_engine.imaging._handle_query_length", return_value=None), \
+             mock.patch("yumi_engine.imaging._windows_disk_identity_by_index", return_value={
+                 "model": "USB Test Disk", "serial": "SER123", "size_gb": 16.0,
+             }):
+            h, reason = imaging._open_and_verify_raw_disk_handle(6, "SER123", 16.0, q)
+        self.assertIs(h, fake_h)
+        self.assertEqual(reason, "")
+        logs = []
+        while not q.empty():
+            m = q.get_nowait()
+            if m.get("type") == "log":
+                logs.append(m.get("text", ""))
+        self.assertTrue(any("falling back to WMI" in t for t in logs))
+        self.assertTrue(any("verified via WMI" in t for t in logs))
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "copy_src.bin"
+            dst = Path(td) / "copy_dst.bin"
+            src.write_bytes(b"ABCD" * 2048)
+            q2 = queue.Queue()
+            rc, copied, _ = imaging._raw_block_copy(
+                str(src), str(dst), q2, cap_bytes=8192, block_size=2048,
+                label_prefix="Cloning", defer_head=False,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(copied, 8192)
+        msgs = []
+        while not q2.empty():
+            msgs.append(q2.get_nowait())
+        self.assertTrue(any(m.get("type") == "log" and "Cloning started" in m.get("text", "") for m in msgs))
+        self.assertTrue(any(m.get("type") == "progress" for m in msgs))
+
 
 if __name__ == "__main__":
     unittest.main()

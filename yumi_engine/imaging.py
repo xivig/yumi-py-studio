@@ -610,7 +610,8 @@ def _open_copy_endpoint(path: str, writable: bool):
     return open(path, "wb" if writable else "rb", buffering=0)
 
 
-def _win32_lock_and_dismount_letter(letter: str, q: queue.Queue) -> Optional[_Win32RawHandle]:
+def _win32_lock_and_dismount_letter(letter: str, q: queue.Queue,
+                                    quiet_missing: bool = False) -> Optional[_Win32RawHandle]:
     """Open \\\\.\\<letter>: and lock+dismount it so Windows will release its
     hold on the underlying physical disk. Returns the open handle - which
     must be kept open, and later closed, to keep the lock held - or None if
@@ -621,7 +622,8 @@ def _win32_lock_and_dismount_letter(letter: str, q: queue.Queue) -> Optional[_Wi
     try:
         h = _Win32RawHandle(f"\\\\.\\{letter}", writable=True)
     except OSError as exc:
-        q.put({"type": "log", "text": f"Couldn't open {letter} to dismount it: {exc}"})
+        if not (quiet_missing and getattr(exc, "winerror", None) in (2, 3, 21)):
+            q.put({"type": "log", "text": f"Couldn't open {letter} to dismount it: {exc}"})
         return None
     if not h.ioctl(_FSCTL_LOCK_VOLUME):
         q.put({"type": "log", "text": f"Couldn't lock {letter} - continuing anyway."})
@@ -666,6 +668,7 @@ def _open_and_verify_raw_disk_handle(disk_num, expected_serial: str,
         return None, reason
 
     try:
+        used_wmi = False
         identity = _handle_query_identity(h)
         length   = _handle_query_length(h)
         if identity is not None and length is not None:
@@ -676,6 +679,7 @@ def _open_and_verify_raw_disk_handle(disk_num, expected_serial: str,
             # fall back to the WMI-by-index check used elsewhere rather
             # than silently skipping verification. The handle is still
             # good to write through once this passes.
+            used_wmi = True
             q.put({"type": "log", "text": f"Disk {disk_num}: handle-based "
                                             f"identity check unavailable, "
                                             f"falling back to WMI."})
@@ -693,6 +697,10 @@ def _open_and_verify_raw_disk_handle(disk_num, expected_serial: str,
                          f"drive you confirmed was {expected_gb:.1f} GB - "
                          f"the disk numbering appears to have shifted. "
                          f"Refresh the drive list and try again.")
+        if used_wmi:
+            q.put({"type": "log",
+                   "text": f"Disk {disk_num}: verified via WMI "
+                           f"({identity.get('model') or 'disk'}, {live_gb:.1f} GB)."})
         return h, ""
     except Exception as exc:
         return _fail(f"Could not verify Disk {disk_num} before writing: {exc}")
@@ -794,7 +802,7 @@ def _prepare_disk_for_raw_write(disk_num, letters: List[str], removable: bool,
     for letter in letters or []:
         if not letter:
             continue
-        h = _win32_lock_and_dismount_letter(letter, q)
+        h = _win32_lock_and_dismount_letter(letter, q, quiet_missing=True)
         if h is not None:
             handles.append(h)
     return ("locked", handles)
@@ -1080,16 +1088,22 @@ def _raw_block_copy(src_path: str, dst_path: str, q: queue.Queue, *,
     owns_dst = dst_handle is None
     use_defer = ((dst_handle is not None) or _is_win_device_path(dst_path)) if defer_head is None else bool(defer_head)
 
+    next_milestone = 25
+
     def _emit_progress():
-        nonlocal last_pct, last_emit_t
+        nonlocal last_pct, last_emit_t, next_milestone
         now = time.time()
-        emit = (int(copied / cap_bytes * 100) != last_pct if cap_bytes
-                else (now - last_emit_t) >= 0.5)
+        cur_pct = int(copied / cap_bytes * 100) if cap_bytes else 0
+        emit = (now - last_emit_t) >= 0.5 or (bool(cap_bytes) and cur_pct != last_pct)
         if emit:
             pct, label = _copy_progress_label(copied, cap_bytes,
                                                now - start_t, label_prefix)
             last_pct, last_emit_t = pct, now
             q.put({"type": "progress", "pct": pct, "label": label})
+            if cap_bytes and pct >= next_milestone and next_milestone < 100:
+                q.put({"type": "log", "text": label})
+                while next_milestone <= pct:
+                    next_milestone += 25
 
     def _next_limit() -> int:
         if not cap_bytes:
@@ -1098,6 +1112,10 @@ def _raw_block_copy(src_path: str, dst_path: str, q: queue.Queue, *,
         return min(block_size, remaining) if remaining > 0 else 0
 
     try:
+        size_hint = f" ({cap_bytes / (1024**3):.1f} GB)" if cap_bytes >= 1024**3 else (
+            f" ({cap_bytes // (1024 * 1024)} MB)" if cap_bytes >= 1024 * 1024 else ""
+        )
+        q.put({"type": "log", "text": f"{label_prefix} started{size_hint} ..."})
         fsrc = _open_copy_endpoint(src_path, writable=False)
         if fdst is None:
             fdst = _open_copy_endpoint(dst_path, writable=True)
@@ -1224,8 +1242,8 @@ def _verify_raw_copy(path: str, expected_hex: str, total_bytes: int,
             copied += len(chunk)
 
             now = time.time()
-            emit = (int(copied / total_bytes * 100) != last_pct if total_bytes
-                    else (now - last_emit_t) >= 0.5)
+            cur_pct = int(copied / total_bytes * 100) if total_bytes else 0
+            emit = (now - last_emit_t) >= 0.5 or (bool(total_bytes) and cur_pct != last_pct)
             if emit:
                 pct, label = _copy_progress_label(copied, total_bytes,
                                                    now - start_t, label_prefix)
@@ -2131,7 +2149,7 @@ def run_clone_drive(body: dict, q: queue.Queue):
             time.sleep(1.5)
 
         dst_removable = bool(body.get("dstRemovable", True))
-        token = _prepare_disk_for_raw_write(dst_device, [], dst_removable, q)
+        token = _prepare_disk_for_raw_write(dst_device, dst_letters, dst_removable, q)
 
         if str(dst_device).isdigit():
             _ok, _why, _ = _check_target(_physical_fp(body.get("dstFingerprint")),

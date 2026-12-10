@@ -3070,8 +3070,12 @@ def _drive_lock_marker_name(root: str) -> Optional[str]:
                     if low in OS_IMAGE_MARKERS:
                         return e.name
                     found = found or e.name
-    except OSError:
-        ignored()
+    except OSError as exc:
+        # Unrecognized filesystem / RAW / transitioning / not-ready USB volumes
+        # (WinError 1005, 21, 31, 1117) are normal states during formatting or
+        # drive cleanup and should not spam errors.log.
+        if getattr(exc, "winerror", None) not in (21, 31, 1005, 1117):
+            ignored()
     return found
 
 
