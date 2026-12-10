@@ -2514,10 +2514,8 @@ def _try_fast_ventoy_clone(body: dict, q: queue.Queue, tracker: JobTracker,
             _finish_clone(1, f"Could not partition Disk {dst_device} for file-only clone.")
             return True
         _wait_for_disk_volume(dst_device)
-        assign_line = (
-            f"assign letter={dst_letters[0].rstrip(':\\')[0]}"
-            if dst_letters else "assign"
-        )
+        dst_ch = re.sub(r"[^A-Za-z]", "", str(dst_letters[0]))[:1].upper() if dst_letters else ""
+        assign_line = f"assign letter={dst_ch}" if dst_ch else "assign"
         dp_fs = "fat32" if prep_fs == "FAT32" else prep_fs.lower()
         format_lines = [
             f"sel disk {dst_device}",
@@ -2530,10 +2528,7 @@ def _try_fast_ventoy_clone(body: dict, q: queue.Queue, tracker: JobTracker,
         if rc_fmt != 0:
             _finish_clone(1, f"Could not quick-format Disk {dst_device} as {prep_fs}.")
             return True
-        assigned = (
-            f"{dst_letters[0].rstrip(':\\')[0]}:"
-            if dst_letters else _win_disk_drive_letter(dst_device)
-        )
+        assigned = f"{dst_ch}:" if dst_ch else _win_disk_drive_letter(dst_device)
         if assigned:
             _copy_mbr_bootcode_if_bios(src_device, str(dst_device), src_root, assigned, q)
         for _ in range(10):
