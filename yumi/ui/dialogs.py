@@ -1290,12 +1290,44 @@ class DiagnosticsDialog(Toplevel):
         self._count_lbl.configure(text=f"Showing {shown} {'log lines' if mode == 'logs' else 'audit entries'}")
 
     def _copy_diag(self):
-        report = collect_diagnostics(self._drive, "\n".join(self._raw_log_lines))
-        self.clipboard_clear()
-        self.clipboard_append(report)
-        messagebox.showinfo("Diagnostics Copied", "Diagnostics report copied to clipboard.", parent=self)
+        if getattr(self, "_diag_busy", False):
+            return
+        self._diag_busy = True
+        try:
+            self.configure(cursor="watch")
+        except Exception:
+            pass
+        raw = "\n".join(self._raw_log_lines)
+        drv = dict(self._drive) if self._drive else None
+
+        def _work():
+            try:
+                report = collect_diagnostics(drv, raw)
+            except Exception as exc:
+                report = f"Diagnostics error: {exc}\n\n{raw}"
+
+            def _done():
+                self._diag_busy = False
+                try:
+                    if not self.winfo_exists():
+                        return
+                    self.configure(cursor="")
+                    self.clipboard_clear()
+                    self.clipboard_append(report)
+                except Exception:
+                    return
+                messagebox.showinfo("Diagnostics Copied", "Diagnostics report copied to clipboard.", parent=self)
+
+            try:
+                self.after(0, _done)
+            except Exception:
+                pass
+
+        threading.Thread(target=_work, daemon=True).start()
 
     def _export_report(self):
+        if getattr(self, "_diag_busy", False):
+            return
         from yumi_engine.job_state import get_default_audit_trail
         out = filedialog.asksaveasfilename(
             parent=self,
@@ -1306,26 +1338,59 @@ class DiagnosticsDialog(Toplevel):
         )
         if not out:
             return
-        if out.lower().endswith(".json"):
-            payload = {
-                "diagnostics": collect_diagnostics(self._drive, "\n".join(self._raw_log_lines)),
-                "logs": self._raw_log_lines,
-                "audit": get_default_audit_trail().read_recent(200),
-            }
-            Path(out).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        else:
-            audit_lines = [
-                f"{e.get('timestamp')} | {e.get('operation')} | {e.get('state')} | {e.get('target')} | {e.get('details')}"
-                for e in get_default_audit_trail().read_recent(100)
-            ]
-            txt = (
-                collect_diagnostics(self._drive, "\n".join(self._raw_log_lines))
-                + "\n\n=== Operation Audit History ===\n"
-                + ("\n".join(audit_lines) if audit_lines else "(none)")
-                + "\n"
-            )
-            Path(out).write_text(txt, encoding="utf-8")
-        messagebox.showinfo("Exported", f"Diagnostics report saved to:\n{out}", parent=self)
+        self._diag_busy = True
+        try:
+            self.configure(cursor="watch")
+        except Exception:
+            pass
+        raw_lines = list(self._raw_log_lines)
+        drv = dict(self._drive) if self._drive else None
+
+        def _work():
+            err = None
+            try:
+                diag_txt = collect_diagnostics(drv, "\n".join(raw_lines))
+                if out.lower().endswith(".json"):
+                    payload = {
+                        "diagnostics": diag_txt,
+                        "logs": raw_lines,
+                        "audit": get_default_audit_trail().read_recent(200),
+                    }
+                    Path(out).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+                else:
+                    audit_lines = [
+                        f"{e.get('timestamp')} | {e.get('operation')} | {e.get('state')} | {e.get('target')} | {e.get('details')}"
+                        for e in get_default_audit_trail().read_recent(100)
+                    ]
+                    txt = (
+                        diag_txt
+                        + "\n\n=== Operation Audit History ===\n"
+                        + ("\n".join(audit_lines) if audit_lines else "(none)")
+                        + "\n"
+                    )
+                    Path(out).write_text(txt, encoding="utf-8")
+            except Exception as exc:
+                err = exc
+
+            def _done():
+                self._diag_busy = False
+                try:
+                    if not self.winfo_exists():
+                        return
+                    self.configure(cursor="")
+                except Exception:
+                    return
+                if err is not None:
+                    messagebox.showerror("Export Failed", str(err), parent=self)
+                else:
+                    messagebox.showinfo("Exported", f"Diagnostics report saved to:\n{out}", parent=self)
+
+            try:
+                self.after(0, _done)
+            except Exception:
+                pass
+
+        threading.Thread(target=_work, daemon=True).start()
 
 
 class FirstRunWizard(Toplevel):

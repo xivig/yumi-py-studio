@@ -1383,6 +1383,51 @@ class YumiApp(
         if q_ui is not None:
             q_ui.put((fn, args, kw))
 
+    def _run_bg_action(self, status_msg: str, work_fn: Callable,
+                       on_ready: Callable, on_error: Optional[Callable] = None) -> None:
+        """Run blocking hardware/I/O inspection *work_fn* off the Tk thread so the UI
+        stays responsive, then invoke *on_ready(result)* on the main thread."""
+        if getattr(self, "_bg_ui_pending", False):
+            return
+        self._bg_ui_pending = True
+        try:
+            self.configure(cursor="watch")
+        except Exception:
+            ignored()
+        if status_msg and hasattr(self, "set_status"):
+            try:
+                self.set_status(status_msg)
+            except Exception:
+                ignored()
+
+        def _worker():
+            try:
+                res = work_fn()
+                err = None
+            except Exception as exc:
+                res = None
+                err = exc
+
+            def _finish():
+                self._bg_ui_pending = False
+                try:
+                    if not self.winfo_exists():
+                        return
+                    self.configure(cursor="")
+                except Exception:
+                    return
+                if err is not None:
+                    if on_error is not None:
+                        on_error(err)
+                    else:
+                        messagebox.showerror("Operation failed", str(err))
+                else:
+                    on_ready(res)
+
+            self._post_ui(_finish)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _poll_ui_queue(self):
         """Drain background-posted UI callbacks on the main thread."""
         q_ui = getattr(self, "_ui_queue", None)
@@ -1396,7 +1441,7 @@ class YumiApp(
                     fn(*args, **kw)
                 except Exception:
                     ignored()
-        self.after(50, self._poll_ui_queue)
+        self.after(16, self._poll_ui_queue)
 
     def _refresh_drive_data_async(self, d: Optional[dict],
                                   on_done: Optional[Callable[[], None]] = None):
@@ -1743,7 +1788,8 @@ class YumiApp(
                                       extra_lines: Optional[list] = None,
                                       data_loss_warning: Optional[str] = "disk",
                                       silent: bool = False,
-                                      silent_if_usb: bool = False
+                                      silent_if_usb: bool = False,
+                                      preloaded_identity_prot: Optional[Tuple[Optional[dict], str]] = None,
                                       ) -> Tuple[bool, str]:
         """Live, last-moment identity check + confirmation dialog for a
         destructive Windows disk operation, shared by Prepare/Restore/Clone.
@@ -1784,7 +1830,11 @@ class YumiApp(
         expose one over WMI (some USB bridge chips don't); callers should
         still proceed in that case, just without the strongest check.
         """
-        identity = _windows_disk_identity_by_index(disk_num)
+        if preloaded_identity_prot is not None:
+            identity, prot = preloaded_identity_prot
+        else:
+            identity = _windows_disk_identity_by_index(disk_num)
+            prot = None
         if identity is None:
             messagebox.showerror(
                 "Could not verify drive",
@@ -1804,7 +1854,8 @@ class YumiApp(
         fp = _fingerprint_from_identity(identity, disk_num)
         # The system disk / the disk YUMI runs from is refused outright - for
         # every action, including a silent Update.
-        prot = _target_protection_windows(disk_num, fp, erase=False)
+        if prot is None:
+            prot = _target_protection_windows(disk_num, fp, erase=False)
         if prot in ("running", "unknown"):
             messagebox.showerror("Drive is protected",
                                  _PROTECTION_TEXT[prot] + "\n\nNothing was changed.")
@@ -1859,7 +1910,8 @@ class YumiApp(
                                                  extra_lines: Optional[list] = None,
                                                  data_loss_warning: Optional[str] = "disk",
                                                  silent: bool = False,
-                                                 silent_if_usb: bool = False
+                                                 silent_if_usb: bool = False,
+                                                 preloaded_letter_tuple: Optional[Tuple[Optional[int], Optional[dict], Optional[str]]] = None,
                                                  ) -> Tuple[bool, int, str]:
         """Same as _confirm_exact_drive_windows, but starting from a drive
         letter (e.g. 'F:') instead of a disk number - resolves the letter
@@ -1889,7 +1941,11 @@ class YumiApp(
         still runs and still blocks on a mismatch, but there's no real
         decision left for the user to make.
         """
-        disk_num, identity = _windows_disk_identity_by_letter(letter)
+        if preloaded_letter_tuple is not None:
+            disk_num, identity, pre_prot = preloaded_letter_tuple
+        else:
+            disk_num, identity = _windows_disk_identity_by_letter(letter)
+            pre_prot = None
         if disk_num is None or identity is None:
             messagebox.showerror(
                 "Could not verify drive",
@@ -1911,7 +1967,8 @@ class YumiApp(
         confirmed, serial = self._confirm_exact_drive_windows(
             disk_num, 0, action_desc, extra_lines=extra_lines,
             data_loss_warning=data_loss_warning, silent=silent,
-            silent_if_usb=silent_if_usb)
+            silent_if_usb=silent_if_usb,
+            preloaded_identity_prot=((identity, pre_prot) if pre_prot is not None else None))
         if confirmed:
             fp = self.__dict__.get("_confirm_fps", {}).get(str(disk_num))
             if fp:
@@ -1982,82 +2039,92 @@ class YumiApp(
                 return
         elif self._refuse_if_protected(False, "updating YUMI on it"):
             return
+
         if mode == "install":
-            if not self._prepare_drive_dialog(d, "install", findings=self._systems_now(d)):
-                return
+            def _scan_install():
+                findings = self._systems_scan_sync(d)
+                pre_id_prot = None
+                pre_letter_tup = None
+                if IS_WINDOWS and d.get("unformatted"):
+                    dn = d.get("phys_drive")
+                    ident = _windows_disk_identity_by_index(dn) if dn not in (None, "") else None
+                    prot = _target_protection_windows(dn, _fingerprint_from_identity(ident, dn), erase=False) if ident is not None else "unknown"
+                    pre_id_prot = (ident, prot)
+                elif IS_WINDOWS:
+                    dev = d.get("device", d.get("path", ""))
+                    dn, ident = _windows_disk_identity_by_letter(dev)
+                    prot = _target_protection_windows(dn, _fingerprint_from_identity(ident, dn), erase=False) if (dn is not None and ident is not None) else "unknown"
+                    pre_letter_tup = (dn, ident, prot)
+                return findings, pre_id_prot, pre_letter_tup
 
-        expected_serial = ""
-        if IS_WINDOWS and d.get("unformatted"):
-            action = "erase and prepare this drive"
-            confirmed, expected_serial = self._confirm_exact_drive_windows(
-                d.get("phys_drive"), d.get("total_gb", 0), action, silent_if_usb=True)
-            if not confirmed:
-                return
-        elif IS_WINDOWS:
-            device = d.get("device", d.get("path", ""))
-            cur_label = d.get("label", "").strip()
-            extra = [f"Currently: {device} \"{cur_label}\""] if cur_label else []
-            if mode == "update":
-                # Nothing destructive here - /U only rewrites the small boot
-                # partition, the data partition is untouched - and
-                # resolve_prepare_mode() re-verifies fresh at execution time
-                # that this drive still actually has YUMI/Ventoy on it
-                # before update mode is used at all. So just re-check the
-                # disk number silently rather than asking the user to
-                # confirm something there's no real decision to make about.
-                confirmed, _disk_num, expected_serial = self._confirm_exact_drive_windows_by_letter(
-                    device, d.get("disk_num", ""), "", data_loss_warning=None, silent=True)
-            else:
-                confirmed, _disk_num, expected_serial = self._confirm_exact_drive_windows_by_letter(
-                    device, d.get("disk_num", ""), "erase and prepare this drive",
-                    extra_lines=extra, silent_if_usb=True)
-            if not confirmed:
-                return
+            def _after_scan_install(res):
+                findings, pre_id_prot, pre_letter_tup = res
+                if not self._prepare_drive_dialog(d, "install", findings=findings):
+                    return
+                expected_serial = ""
+                if IS_WINDOWS and d.get("unformatted"):
+                    action = "erase and prepare this drive"
+                    confirmed, expected_serial = self._confirm_exact_drive_windows(
+                        d.get("phys_drive"), d.get("total_gb", 0), action,
+                        silent_if_usb=True, preloaded_identity_prot=pre_id_prot)
+                    if not confirmed:
+                        return
+                elif IS_WINDOWS:
+                    device = d.get("device", d.get("path", ""))
+                    cur_label = d.get("label", "").strip()
+                    extra = [f"Currently: {device} \"{cur_label}\""] if cur_label else []
+                    confirmed, _disk_num, expected_serial = self._confirm_exact_drive_windows_by_letter(
+                        device, d.get("disk_num", ""), "erase and prepare this drive",
+                        extra_lines=extra, silent_if_usb=True, preloaded_letter_tuple=pre_letter_tup)
+                    if not confirmed:
+                        return
+                self._start_prepare_job(d, mode, expected_serial, on_done=after_done)
 
-        if mode != "update":
-            self._start_prepare_job(d, mode, expected_serial, on_done=after_done)
+            self._run_bg_action("Inspecting drive before prepare…", _scan_install, _after_scan_install)
             return
 
-        # Update mode: read the Ventoy version actually on the drive
-        # before proceeding, so the user isn't updating blind - the
-        # silent identity re-check above confirms it's still the same
-        # physical disk, but says nothing about what version is already
-        # on it. installed_ventoy_version() means a subprocess (a brief
-        # self-managed mount on Linux, a PowerShell Get-Partition/
-        # Get-Volume query on Windows) - can be a few hundred ms, so this
-        # runs on a worker thread rather than blocking the Tk mainloop,
-        # with prep_chk itself spinning to show something's happening
-        # right where the user's attention already is.
+        # Update mode: run identity re-check + installed Ventoy check on worker thread cleanly
         self._start_prep_chk_spinner()
 
         def worker():
+            pre_letter_tup = None
+            if IS_WINDOWS:
+                dev = d.get("device", d.get("path", ""))
+                dn, ident = _windows_disk_identity_by_letter(dev)
+                prot = _target_protection_windows(dn, _fingerprint_from_identity(ident, dn), erase=False) if (dn is not None and ident is not None) else "unknown"
+                pre_letter_tup = (dn, ident, prot)
             try:
                 installed = installed_ventoy_version(d)
             except Exception:
                 installed = None
-            # The version comes from the small boot (EFI) partition; the data
-            # partition is a separate read, and it is the one run_prepare uses
-            # to decide update vs. erase. Check it here too (with retries, on
-            # this worker thread) so an unreadable drive stops the update NOW.
             try:
                 data_state = (probe_ventoy_bootloader(Path(d.get("path") or ""), attempts=4)
                               if d.get("path") else None)
             except Exception:
                 data_state = None
             self._post_ui(self._continue_update_after_version_check,
-                          d, mode, expected_serial, installed, data_state)
+                          d, mode, pre_letter_tup, installed, data_state)
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _continue_update_after_version_check(self, d: dict, mode: str,
-                                              expected_serial: str,
+                                              pre_letter_or_serial,
                                               installed: Optional[str],
                                               data_state: Optional[bool] = True):
         """Runs on the main thread once on_prepare_click()'s background
-        installed_ventoy_version() read completes. Builds the version
-        comparison line, shows the confirm dialog, and either proceeds
-        to _start_prepare_job() or returns having started nothing."""
+        installed_ventoy_version() read completes."""
         self._stop_prep_chk_spinner()
+
+        expected_serial = ""
+        if IS_WINDOWS and isinstance(pre_letter_or_serial, tuple):
+            device = d.get("device", d.get("path", ""))
+            confirmed, _disk_num, expected_serial = self._confirm_exact_drive_windows_by_letter(
+                device, d.get("disk_num", ""), "", data_loss_warning=None, silent=True,
+                preloaded_letter_tuple=pre_letter_or_serial)
+            if not confirmed:
+                return
+        elif isinstance(pre_letter_or_serial, str):
+            expected_serial = pre_letter_or_serial
 
         if not installed:
             # Backstop: never update a drive we can't confirm has Ventoy.
@@ -2509,59 +2576,72 @@ class YumiApp(
 
         drive_name = d.get("label") or d.get("device") or d.get("path") or "the drive"
         device = d.get("device", d.get("path", ""))
-        findings = self._systems_now(d)
-        sys_lines = systems_warning_lines(findings)
-        if any(f.get("system") for f in findings):
-            sys_lines.append(systems_erase_sentence(findings))
 
-        disk_num = d.get("disk_num", "")
-        expected_serial = ""
-        if IS_WINDOWS:
-            cur_label = d.get("label", "").strip()
-            extra = list(sys_lines)
-            extra += [f"Currently: {device} \"{cur_label}\""] if cur_label else []
-            _dl, _cp = self._drive_pending_work(d)
-            if _dl or _cp:
-                extra.append(f"{len(_dl) + len(_cp)} queued download/copy item(s) for this "
-                             "drive will be cleared.")
-            confirmed, disk_num, expected_serial = self._confirm_exact_drive_windows_by_letter(
-                device, d.get("disk_num", ""),
-                f"wipe and format this drive as exFAT with label \"{result['label']}\"",
-                extra_lines=extra)
-            ok = confirmed
-        else:
-            _dl, _cp = self._drive_pending_work(d)
-            _n = len(_dl) + len(_cp)
-            _q = (f"\n\n{_n} queued download/copy item(s) for this drive will be cleared."
-                  if _n else "")
-            ok = messagebox.askyesno(
-                "Confirm wipe",
-                ("\n".join(sys_lines) + "\n\n" if sys_lines else "") +
-                f"This permanently erases {disk_erase_words(d, drive_mounted_roots(d))}.\n\n"
-                f"The disk is then formatted as one exFAT drive with label "
-                f"\"{result['label']}\"." + _q + "\n\n"
-                "This cannot be undone. Are you sure?",
-                icon="warning",
-            )
-        if not ok:
-            return
-        if not self._confirm_systems_typed(d, findings, "wipe and format it"):
-            return
-        _cleared = self._clear_pending_work_for_wipe(d)
-        if _cleared:
-            self._autodl_log(None, f"Cleared {_cleared} queued item(s) for the drive being wiped.", "warn")
+        def _scan_wipe():
+            findings = self._systems_scan_sync(d)
+            pre_letter_tup = None
+            if IS_WINDOWS:
+                dn, ident = _windows_disk_identity_by_letter(device)
+                prot = _target_protection_windows(dn, _fingerprint_from_identity(ident, dn), erase=False) if (dn is not None and ident is not None) else "unknown"
+                pre_letter_tup = (dn, ident, prot)
+            return findings, pre_letter_tup
 
-        is_dry_wipe = bool(getattr(self, "tools_dry_run_var", None) and self.tools_dry_run_var.get())
-        self._start_job(run_wipe, {
-            "device":         device,
-            "diskNum":        disk_num,
-            "expectedSerial": expected_serial,
-            "fingerprint":    self._fp_for_drive(d),
-            "label":          result["label"],
-            "fs":             "exFAT",
-            "dry_run":        is_dry_wipe,
-        }, title=("Previewing wipe (Dry Run)…" if is_dry_wipe else "Wiping & formatting drive…"),
-           on_done=self.refresh_drives)
+        def _after_scan_wipe(res):
+            findings, pre_letter_tup = res
+            sys_lines = systems_warning_lines(findings)
+            if any(f.get("system") for f in findings):
+                sys_lines.append(systems_erase_sentence(findings))
+
+            disk_num = d.get("disk_num", "")
+            expected_serial = ""
+            if IS_WINDOWS:
+                cur_label = d.get("label", "").strip()
+                extra = list(sys_lines)
+                extra += [f"Currently: {device} \"{cur_label}\""] if cur_label else []
+                _dl, _cp = self._drive_pending_work(d)
+                if _dl or _cp:
+                    extra.append(f"{len(_dl) + len(_cp)} queued download/copy item(s) for this "
+                                 "drive will be cleared.")
+                confirmed, disk_num, expected_serial = self._confirm_exact_drive_windows_by_letter(
+                    device, d.get("disk_num", ""),
+                    f"wipe and format this drive as exFAT with label \"{result['label']}\"",
+                    extra_lines=extra, preloaded_letter_tuple=pre_letter_tup)
+                ok = confirmed
+            else:
+                _dl, _cp = self._drive_pending_work(d)
+                _n = len(_dl) + len(_cp)
+                _q = (f"\n\n{_n} queued download/copy item(s) for this drive will be cleared."
+                      if _n else "")
+                ok = messagebox.askyesno(
+                    "Confirm wipe",
+                    ("\n".join(sys_lines) + "\n\n" if sys_lines else "") +
+                    f"This permanently erases {disk_erase_words(d, drive_mounted_roots(d))}.\n\n"
+                    f"The disk is then formatted as one exFAT drive with label "
+                    f"\"{result['label']}\"." + _q + "\n\n"
+                    "This cannot be undone. Are you sure?",
+                    icon="warning",
+                )
+            if not ok:
+                return
+            if not self._confirm_systems_typed(d, findings, "wipe and format it"):
+                return
+            _cleared = self._clear_pending_work_for_wipe(d)
+            if _cleared:
+                self._autodl_log(None, f"Cleared {_cleared} queued item(s) for the drive being wiped.", "warn")
+
+            is_dry_wipe = bool(getattr(self, "tools_dry_run_var", None) and self.tools_dry_run_var.get())
+            self._start_job(run_wipe, {
+                "device":         device,
+                "diskNum":        disk_num,
+                "expectedSerial": expected_serial,
+                "fingerprint":    self._fp_for_drive(d),
+                "label":          result["label"],
+                "fs":             "exFAT",
+                "dry_run":        is_dry_wipe,
+            }, title=("Previewing wipe (Dry Run)…" if is_dry_wipe else "Wiping & formatting drive…"),
+               on_done=self.refresh_drives)
+
+        self._run_bg_action("Scanning drive before wipe…", _scan_wipe, _after_scan_wipe)
 
     def do_install(self):
         if self._refuse_if_busy(False):

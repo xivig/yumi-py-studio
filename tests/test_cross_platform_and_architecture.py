@@ -298,6 +298,106 @@ class TestRefactoredArchitectureAndHeadlessTkSmoke(unittest.TestCase):
             self.assertEqual(str(btn.cget("cursor")), "hand2")
             app.destroy()
 
+    def test_destination_picker_opens_immediately_when_list_drives_is_slow(self):
+        import time
+        import tkinter as tk
+        try:
+            app = yumi_gui.YumiApp()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk display unavailable: {exc}")
+        app.withdraw()
+        src_drv = {
+            "disk_num": "7", "device": "J:", "label": "Bandhu",
+            "fs": "NTFS", "total_gb": 57.4, "removable": True,
+        }
+        usb_drv = {
+            "disk_num": "6", "device": "F:", "label": "YUMI2",
+            "fs": "FAT32", "total_gb": 57.8, "removable": True,
+        }
+        app.drives = []
+        app.selected_drive = src_drv
+        t_start = time.monotonic()
+        open_elapsed = []
+        seen_threads = []
+
+        def _slow_list_drives(all_drives=False):
+            seen_threads.append(mock.sentinel.worker if __import__("threading").current_thread().name != "MainThread" else "main")
+            time.sleep(1.0)
+            return [src_drv, usb_drv]
+
+        def _poll_until_ready():
+            wins = [w for w in app.winfo_children() if isinstance(w, tk.Toplevel)]
+            if not wins:
+                app.after(10, _poll_until_ready)
+                return
+            if not open_elapsed:
+                open_elapsed.append(time.monotonic() - t_start)
+            w = wins[0]
+            if not getattr(w, "_is_scan_applied", lambda: False)() and (time.monotonic() - t_start) < 3.5:
+                app.after(20, _poll_until_ready)
+                return
+            w._confirm_picker()
+
+        app.after(15, _poll_until_ready)
+        with mock.patch("yumi.ui.tabs.tools_tab.list_drives", side_effect=_slow_list_drives):
+            picked = app._pick_destination_drive(src_drv)
+        app.destroy()
+        self.assertTrue(open_elapsed, "Destination picker dialog did not appear immediately")
+        self.assertLess(open_elapsed[0], 0.85, f"Modal creation blocked on 1.0s slow list_drives: {open_elapsed[0]:.3f}s")
+        self.assertEqual(seen_threads, [mock.sentinel.worker], "list_drives must run off the MainThread")
+        self.assertIsNotNone(picked)
+        self.assertEqual(picked.get("disk_num"), "6")
+
+    def test_blocking_click_handlers_use_background_offload(self):
+        import threading
+        import tkinter as tk
+        try:
+            app = yumi_gui.YumiApp()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk display unavailable: {exc}")
+        app.withdraw()
+        try:
+            src_drv = {
+                "disk_num": "7", "device": "J:", "label": "Bandhu", "path": "J:\\",
+                "fs": "NTFS", "total_gb": 57.4, "used_gb": 0.25, "removable": True,
+                "has_ventoy": True, "has_yumi": True, "prepared": True,
+            }
+            dst_drv = {
+                "disk_num": "6", "device": "F:", "label": "TargetUSB", "path": "F:\\",
+                "fs": "EXFAT", "total_gb": 57.8, "removable": True,
+            }
+            app.selected_drive = src_drv
+            bg_calls = []
+
+            def _fake_bg(status_msg, work_fn, on_ready, on_error=None):
+                bg_calls.append(status_msg)
+
+            with mock.patch.object(app, "_run_bg_action", side_effect=_fake_bg), \
+                 mock.patch.object(app, "_pick_destination_drive", return_value=dst_drv):
+                app.on_clone_click()
+                with mock.patch("yumi.ui.tabs.tools_tab.filedialog.asksaveasfilename", return_value="C:/tmp/test.zip"):
+                    app.on_backup_click()
+                with mock.patch("yumi.ui.tabs.tools_tab.filedialog.askopenfilename", return_value="C:/tmp/test.iso"):
+                    app.on_write_image_click()
+                app.selected_drive = dict(src_drv, prepared=False)
+                app.on_prepare_click()
+
+            self.assertEqual(len(bg_calls), 4, f"Expected all 4 click handlers to use _run_bg_action, got {bg_calls}")
+
+            diag_threads = []
+            diag = yumi.ui.dialogs.DiagnosticsDialog(app, ["line1"], drive=src_drv)
+            with mock.patch("yumi.ui.dialogs.collect_diagnostics", side_effect=lambda *a, **kw: (diag_threads.append(threading.current_thread().name), "diag ok")[1]):
+                diag._copy_diag()
+                deadline = __import__("time").monotonic() + 2.0
+                while not diag_threads and __import__("time").monotonic() < deadline:
+                    app.update()
+                    __import__("time").sleep(0.01)
+            diag.destroy()
+            self.assertTrue(diag_threads, "DiagnosticsDialog._copy_diag did not invoke collect_diagnostics")
+            self.assertNotEqual(diag_threads[0], "MainThread", "collect_diagnostics must run off MainThread")
+        finally:
+            app.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()
