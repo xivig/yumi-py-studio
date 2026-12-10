@@ -1078,7 +1078,7 @@ def styled_button(parent, text, command=None, accent=False, danger=False,
 
     if _PIL_AVAILABLE:
         icon_px = scaled(13 if small else 15)
-        icon_gap = scaled(6)
+        icon_gap = scaled(8)
 
         def _layout_content(raw_txt: str, ic_name: Optional[str]):
             txt_s = str(raw_txt or "")
@@ -1094,7 +1094,7 @@ def styled_button(parent, text, command=None, accent=False, danger=False,
                 sp_w = 4.0
 
             if ic_name and txt_s:
-                n_sp = max(2, int(round((icon_px + icon_gap) / sp_w)))
+                n_sp = max(2, math.ceil((icon_px + icon_gap) / sp_w))
                 prefix = " " * n_sp
                 disp = prefix + txt_s
                 try:
@@ -1103,7 +1103,7 @@ def styled_button(parent, text, command=None, accent=False, danger=False,
                 except Exception:
                     pref_w = icon_px + icon_gap
                     tot_span = pref_w + raw_w
-                w_m = max(scaled(38 if small else 56), int(tot_span) + pad[0] * 2)
+                w_m = max(scaled(40 if small else 58), int(tot_span) + pad[0] * 2)
                 h_m = max(scaled(28 if small else 36), max(line_h, icon_px) + pad[1] * 2)
                 return disp, w_m, h_m, int(tot_span), int(pref_w)
             elif ic_name:
@@ -1126,9 +1126,9 @@ def styled_button(parent, text, command=None, accent=False, danger=False,
             _, _, _, tot_span, pref_w = _layout_content(raw_txt, ic_name)
             if ic_name:
                 if str(raw_txt or ""):
-                    # Position icon immediately left of raw_txt inside centered compound text
+                    # Position icon safely to the left of raw_txt inside centered compound text
                     start_x = (rw - tot_span) / 2.0
-                    ix = int(round(start_x + pref_w - icon_gap - icon_px))
+                    ix = max(scaled(6), int(round(start_x + pref_w - icon_gap - icon_px)))
                 else:
                     ix = (rw - icon_px) // 2
                 iy = (rh - icon_px) // 2
@@ -1164,7 +1164,7 @@ def styled_button(parent, text, command=None, accent=False, danger=False,
             fg=fg,
             activebackground=outer_bg,
             activeforeground=fg,
-            disabledforeground=C["muted"],
+            disabledforeground="#6c757d" if THEME == "dark" else "#9aa2ac",
             relief="flat",
             cursor="hand2" if init_state != "disabled" else "arrow",
             font=btn_font,

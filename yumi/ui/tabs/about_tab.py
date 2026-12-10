@@ -192,14 +192,16 @@ class AboutTabMixin:
         self._about_update_status_lbl = tk.Label(
             upd_card, text="", bg=C["panel"], fg=C["success"], font=UF(9, "bold"), anchor="w",
         )
-        diag_btn = styled_button(ver_row, "Copy diagnostics", self._on_copy_diagnostics, small=True, icon="copy")
-        diag_btn.pack(side="left", padx=(8, 0))
+        diag_row = tk.Frame(upd_card, bg=C["panel"])
+        diag_row.pack(fill="x", padx=14, pady=(0, 8))
+        diag_btn = styled_button(diag_row, "Copy diagnostics", self._on_copy_diagnostics, small=True, icon="copy")
+        diag_btn.pack(side="left")
         add_tooltip(diag_btn, "Copy version, system and selected-drive details (and the last log) to the "
                               "clipboard for a bug report.")
         if hasattr(self, "open_diagnostics_dialog"):
-            styled_button(ver_row, "Diagnostics Explorer…", self.open_diagnostics_dialog, small=True, icon="activity").pack(side="left", padx=(8, 0))
+            styled_button(diag_row, "Diagnostics Explorer…", self.open_diagnostics_dialog, small=True, icon="activity").pack(side="left", padx=(8, 0))
         if hasattr(self, "open_setup_wizard"):
-            styled_button(ver_row, "Setup Wizard…", self.open_setup_wizard, small=True, icon="magic").pack(side="left", padx=(8, 0))
+            styled_button(diag_row, "Setup Wizard…", self.open_setup_wizard, small=True, icon="magic").pack(side="left", padx=(8, 0))
         self._check_updates_var = BooleanVar(value=bool(_SETTINGS.get("check_updates_at_startup", True)))
         self._check_updates_var.trace_add(
             "write", lambda *_a: save_settings(check_updates_at_startup=bool(self._check_updates_var.get())))

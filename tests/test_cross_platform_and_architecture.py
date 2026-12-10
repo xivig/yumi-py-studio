@@ -436,6 +436,37 @@ class TestRefactoredArchitectureAndHeadlessTkSmoke(unittest.TestCase):
 
             alert = widgets.bs_alert(app, title="Bootstrap 5", text="Subtle alert body", kind="info")
             self.assertIsNotNone(alert.body)
+
+            # Verify zero mapped rounded buttons are clipped across tabs and dialogs
+            clipped = []
+
+            def _scan_clipped(root_w):
+                if isinstance(root_w, tk.Button) and root_w.winfo_ismapped():
+                    if root_w.winfo_width() < root_w.winfo_reqwidth() - 2 or root_w.winfo_height() < root_w.winfo_reqheight() - 2:
+                        clipped.append((root_w.cget("text"), root_w.winfo_width(), root_w.winfo_reqwidth(), root_w.winfo_height(), root_w.winfo_reqheight()))
+                for ch in root_w.winfo_children():
+                    _scan_clipped(ch)
+
+            app.geometry("900x700")
+            for tab in ("dashboard", "backup", "about"):
+                app.switch_tab(tab)
+                app.update_idletasks()
+                app.update()
+                _scan_clipped(app)
+
+            diag = yumi.ui.dialogs.DiagnosticsDialog(app, ["log1"], drive=None)
+            diag.update_idletasks()
+            diag.update()
+            _scan_clipped(diag)
+            diag.destroy()
+
+            wiz = yumi.ui.dialogs.FirstRunWizard(app, current_fs="EXFAT")
+            wiz.update_idletasks()
+            wiz.update()
+            _scan_clipped(wiz)
+            wiz.destroy()
+
+            self.assertEqual(clipped, [], f"Clipped rounded buttons detected: {clipped}")
         finally:
             app.destroy()
 

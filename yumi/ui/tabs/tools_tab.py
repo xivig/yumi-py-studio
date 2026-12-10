@@ -289,15 +289,19 @@ class ToolsTabMixin:
             "saved above onto this drive.")
         hint_row = tk.Frame(write_box, bg=C["panel"])
         hint_row.pack(anchor="w", fill="x", padx=14, pady=(6, 0))
-        tk.Label(hint_row, text="Want to keep your YUMI drive and add an ISO alongside "
-                                "the others instead?", bg=C["panel"], fg=C["muted"],
-                 font=UF(9), wraplength=400, justify="left", anchor="w").pack(side="left")
         go_create = styled_button(
             hint_row, "Go to Create",
             lambda: self.switch_tab("create"),
-            ghost=True, small=True,
+            ghost=True, small=True, icon="arrow-right",
         )
-        go_create.pack(side="left", padx=(8, 0))
+        go_create.pack(side="right", padx=(8, 0))
+        hint_lbl = tk.Label(hint_row, text="Want to keep your YUMI drive and add an ISO alongside "
+                                           "the others instead?", bg=C["panel"], fg=C["muted"],
+                            font=UF(9), wraplength=320, justify="left", anchor="w")
+        hint_lbl.pack(side="left", fill="x", expand=True)
+        hint_row.bind("<Configure>", lambda _e, lbl=hint_lbl, row=hint_row, b=go_create: lbl.configure(
+            wraplength=max(140, row.winfo_width() - max(80, b.winfo_reqwidth()) - 18)
+        ), add="+")
         make_check(write_box, "Check the drive afterwards (recommended)", self.verify_write_var)
         if IS_WINDOWS:
             make_check(write_box,

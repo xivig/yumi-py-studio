@@ -1161,8 +1161,8 @@ class DiagnosticsDialog(Toplevel):
         _apply_window_chrome(self)
         self.title("Diagnostics & Operation History")
         self.configure(bg=C["bg"])
-        self.geometry(f"{scaled_window(820)}x{scaled_window(560)}")
-        self.minsize(scaled_window(620), scaled_window(420))
+        self.geometry(f"{scaled_window(860)}x{scaled_window(590)}")
+        self.minsize(scaled_window(660), scaled_window(450))
         self._drive = drive
         self._raw_log_lines = list(log_lines)
         self._mode_var = StringVar(value="logs")
@@ -1192,13 +1192,25 @@ class DiagnosticsDialog(Toplevel):
         self._search_var.trace_add("write", lambda *_: self._refresh_view())
 
         for lvl in ("ALL", "ERROR", "WARN", "SUCCESS"):
-            tk.Radiobutton(
+            rb = tk.Radiobutton(
                 bar, text=lvl, value=lvl, variable=self._level_var,
                 command=self._refresh_view,
                 bg=C["panel2"], fg=C["text"], selectcolor=C["accent_soft"],
-                indicatoron=False, padx=8, pady=3, relief="flat", bd=0,
+                indicatoron=False, padx=10, pady=4, relief="flat", bd=0,
+                highlightthickness=1, highlightbackground=C["border"],
                 font=UF(8, "bold"), cursor="hand2",
-            ).pack(side="left", padx=2)
+            )
+            rb.pack(side="left", padx=3)
+
+        # Pack bottom footer BEFORE expanding body_outer so footer buttons are never clipped
+        foot = tk.Frame(self, bg=C["bg"])
+        foot.pack(side="bottom", fill="x", padx=16, pady=(4, 14))
+        self._count_lbl = tk.Label(foot, text="", bg=C["bg"], fg=C["muted"], font=UF(9))
+        self._count_lbl.pack(side="left")
+        styled_button(foot, "Close", self.destroy, small=True, icon="x-circle").pack(side="right")
+        styled_button(foot, "Export Report…", self._export_report, small=True, accent=True, icon="download").pack(side="right", padx=(0, 8))
+        styled_button(foot, "Copy Diagnostics", self._copy_diag, small=True, icon="copy").pack(side="right", padx=(0, 8))
+        styled_button(foot, "Refresh", self._refresh_view, small=True, icon="arrow-repeat").pack(side="right", padx=(0, 8))
 
         body_outer = RoundedCard(self, bg=C["panel"], border=C["border"],
                                  outer_bg=C["bg"], radius=scaled(10), pad=4)
@@ -1208,7 +1220,7 @@ class DiagnosticsDialog(Toplevel):
         sb.pack(side="right", fill="y")
         self._text = tk.Text(
             body, bg=C["entry_bg"], fg=C["text"], relief="flat", bd=0,
-            font=MF(9), padx=10, pady=8, wrap="word", yscrollcommand=sb.set,
+            font=MF(9), padx=10, pady=8, wrap="word", height=12, yscrollcommand=sb.set,
         )
         self._text.pack(fill="both", expand=True)
         sb.config(command=self._text.yview)
@@ -1217,15 +1229,6 @@ class DiagnosticsDialog(Toplevel):
         self._text.tag_configure("SUCCESS", foreground=C["success"])
         self._text.tag_configure("HINT", foreground=C["accent"])
         self._text.tag_configure("LOG", foreground=C["text"])
-
-        foot = tk.Frame(self, bg=C["bg"])
-        foot.pack(fill="x", padx=16, pady=(0, 12))
-        self._count_lbl = tk.Label(foot, text="", bg=C["bg"], fg=C["muted"], font=UF(9))
-        self._count_lbl.pack(side="left")
-        styled_button(foot, "Close", self.destroy, small=True, icon="x-circle").pack(side="right")
-        styled_button(foot, "Export Report…", self._export_report, small=True, accent=True, icon="download").pack(side="right", padx=(0, 8))
-        styled_button(foot, "Copy Diagnostics", self._copy_diag, small=True, icon="copy").pack(side="right", padx=(0, 8))
-        styled_button(foot, "Refresh", self._refresh_view, small=True, icon="arrow-repeat").pack(side="right", padx=(0, 8))
 
         self.bind("<Escape>", lambda _e: self.destroy())
         self.bind("<Control-f>", lambda _e: self._search_entry.focus_set())
@@ -1424,22 +1427,26 @@ class FirstRunWizard(Toplevel):
         self._sub_lbl = tk.Label(self, text="", bg=C["bg"], fg=C["muted"], font=UF(9), anchor="w")
         self._sub_lbl.pack(fill="x", padx=20, pady=(0, 10))
 
-        wiz_outer = RoundedCard(self, bg=C["panel"], border=C["border"],
-                                outer_bg=C["bg"], radius=scaled(10), pad=4)
-        wiz_outer.pack(fill="both", expand=True, padx=20, pady=(0, 12))
-        self._body = wiz_outer.body
-
+        # Pack footer nav BEFORE expanding body so buttons never clip off the bottom
         nav = tk.Frame(self, bg=C["bg"])
-        nav.pack(fill="x", padx=20, pady=(0, 16))
-        self._back_btn = styled_button(nav, "← Back", self._prev, small=True)
+        nav.pack(side="bottom", fill="x", padx=20, pady=(4, 16))
+        self._back_btn = styled_button(nav, "Back", self._prev, small=True, icon="chevron-left")
         self._back_btn.pack(side="left")
-        self._next_btn = styled_button(nav, "Next →", self._next, accent=True)
+        self._next_btn = styled_button(nav, "Next", self._next, accent=True, icon="arrow-right")
         self._next_btn.pack(side="right")
         styled_button(nav, "Skip", self._skip, small=True).pack(side="right", padx=(0, 8))
 
+        wiz_outer = RoundedCard(self, bg=C["panel"], border=C["border"],
+                                outer_bg=C["bg"], radius=scaled(10), pad=4)
+        wiz_outer.pack(fill="both", expand=True, padx=20, pady=(0, 10))
+        self._body = wiz_outer.body
+
         self.bind("<Escape>", lambda _e: self._skip())
         self._render_step()
-        self.geometry(f"{scaled_window(560)}x{scaled_window(370)}")
+        self.update_idletasks()
+        wiz_w = max(scaled_window(580), self.winfo_reqwidth() + scaled(8))
+        wiz_h = max(scaled_window(420), self.winfo_reqheight() + scaled(14))
+        self.geometry(f"{wiz_w}x{wiz_h}")
 
     def _clear_body(self):
         for w in self._body.winfo_children():
@@ -1491,7 +1498,10 @@ class FirstRunWizard(Toplevel):
             ).pack(fill="x", pady=(4, 0))
 
         self._back_btn.configure(state="normal" if self._step > 0 else "disabled")
-        self._next_btn.configure(text="Finish" if self._step == 2 else "Next →")
+        self._next_btn.configure(
+            text="Finish" if self._step == 2 else "Next",
+            icon="check-circle" if self._step == 2 else "arrow-right",
+        )
 
     def _prev(self):
         if self._step > 0:
