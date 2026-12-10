@@ -1,5 +1,18 @@
 # YUMI Py changelog
 
+## 1.1.18
+- **Disk Capacity & Post-Format Validation**:
+  - Fixed `run_prepare`, `run_wipe`, and `_run_flash_image_inner` reading `live_fp.get("size")` instead of `"size_bytes"` (which caused `destination capacity could not be determined (0 bytes)` on real Windows and Linux drives); added `fingerprint_size_bytes()` in `yumi_engine/job_state.py`.
+  - Fixed `validate_partition_layout()` and Windows `run_prepare` post-layout verification to accept `list`/`tuple` partition layouts returned by `_windows_partition_layout` and `_linux_partition_layout`.
+  - Fixed `recovery_guidance()` falsely emitting `IRREVERSIBLE OPERATION` when `wipe_drive`, `prepare_install`, `flash_image`, or `clone_drive` fail during pre-write validation before `irreversible_reached` is set.
+- **Raw Drive Cloning & Flashing (Windows)**:
+  - Fixed `[Errno 5] WriteFile failed: Access is denied.` during `run_clone_drive` caused by Windows PnP mounting the newly-written MBR partition mid-copy: `_raw_block_copy` (on raw Windows devices/handles) and `_flash_write_image` now defer writing block 0 (sector 0 / MBR / GPT header) until all remaining blocks are written.
+  - Updated `run_clone_drive` to lock/dismount `dstLetters` prior to `diskpart clean` and write through a single identity-verified handle from `_open_and_verify_raw_disk_handle`.
+- **UI & Diagnostics Polish**:
+  - Fixed progress bar header text overlap in `yumi/ui/main_window.py` and `yumi/ui/controllers/job_controller.py` by packing right-side controls (`Timer`, `Cancel`, `Copy log`, `Diagnostics…`) first in a dedicated container, eliding `_prog_pct_lbl` to fit available pixel width, and removing duplicate stage text from the timer label.
+  - Fixed `RoundedCard._redraw` in `yumi/ui/widgets.py` calling `cv.lower(self.body)` (which spammed `errors.log` with `TclError: invalid boolean operator in tag search expression`) to use `self.body.lift()`.
+  - Fixed `_read_appnd` in `yumi_engine/jobs.py` logging `FileNotFoundError` to `errors.log` when optional `APPND` markers are absent.
+
 ## 1.1.17
 - **Security (LAN Share)**:
   - **Authenticated HTTP(S) & WebSocket Relay**: Bound internal `websockify` exclusively to `127.0.0.1` (never `0.0.0.0`) and relayed noVNC console traffic through the authenticated `/websockify` endpoint on the main HTTP(S) server with per-session, short-lived, single-use `ws_token` credentials, LAN IP allowlist checks, and `409 Conflict` competing-client protection.

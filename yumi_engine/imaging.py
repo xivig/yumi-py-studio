@@ -9,6 +9,7 @@ from .errlog import ignored
 from .job_state import (  # noqa: F401
     JobPhase,
     JobTracker,
+    fingerprint_size_bytes,
     recovery_guidance,
     validate_device_capacity,
 )
@@ -1024,6 +1025,7 @@ def _raw_block_copy(src_path: str, dst_path: str, q: queue.Queue, *,
                      compute_hash: bool = False,
                      cancel_event: Optional[threading.Event] = None,
                      dst_handle=None,
+                     defer_head: Optional[bool] = None,
                      ) -> Tuple[int, int, Optional[str]]:
     """Sector-for-sector copy between two raw paths - a physical drive
     (\\\\.\\PhysicalDriveN), a volume (\\\\.\\<letter>:), or a plain image
@@ -1058,48 +1060,110 @@ def _raw_block_copy(src_path: str, dst_path: str, q: queue.Queue, *,
     this function will not close a handle it didn't open itself, and
     dst_path is ignored when dst_handle is given.
 
+    `defer_head`, when True (default for raw Windows physical-disk writes),
+    defers writing the first chunk (sector 0 / MBR / GPT header) until all
+    subsequent sectors have been written so Windows PnP cannot mount a
+    newly-written partition mid-copy and reject later WriteFile calls with
+    ERROR_ACCESS_DENIED (KB942448).
+
     Returns (returncode, bytes_copied, hex_digest_or_None). rc is 0 for a
     complete copy, 1 for an error, 2 for a user cancellation.
     """
     hasher = hashlib.sha256() if compute_hash else None
     copied = 0
+    planned = 0
     last_pct = -1
     last_emit_t = 0.0
     start_t = time.time()
     fsrc = None
     fdst = dst_handle
     owns_dst = dst_handle is None
+    use_defer = ((dst_handle is not None) or _is_win_device_path(dst_path)) if defer_head is None else bool(defer_head)
+
+    def _emit_progress():
+        nonlocal last_pct, last_emit_t
+        now = time.time()
+        emit = (int(copied / cap_bytes * 100) != last_pct if cap_bytes
+                else (now - last_emit_t) >= 0.5)
+        if emit:
+            pct, label = _copy_progress_label(copied, cap_bytes,
+                                               now - start_t, label_prefix)
+            last_pct, last_emit_t = pct, now
+            q.put({"type": "progress", "pct": pct, "label": label})
+
+    def _next_limit() -> int:
+        if not cap_bytes:
+            return block_size
+        remaining = cap_bytes - planned
+        return min(block_size, remaining) if remaining > 0 else 0
+
     try:
         fsrc = _open_copy_endpoint(src_path, writable=False)
         if fdst is None:
             fdst = _open_copy_endpoint(dst_path, writable=True)
-        while True:
+
+        first_limit = _next_limit()
+        first_chunk = fsrc.read(first_limit) if first_limit > 0 else b""
+        if first_chunk:
+            planned += len(first_chunk)
+            if hasher is not None:
+                hasher.update(first_chunk)
+
+        second_chunk = b""
+        if first_chunk and use_defer:
+            nxt = _next_limit()
+            if nxt > 0:
+                second_chunk = fsrc.read(nxt)
+
+        if first_chunk and use_defer and second_chunk:
+            # Skip sector 0..len(first_chunk) until the end so Windows never sees
+            # an MBR/GPT partition table and mounts the volume mid-copy.
+            fdst.seek(len(first_chunk))
+            pending = second_chunk
+            while pending:
+                if cancel_event is not None and cancel_event.is_set():
+                    fdst.flush()
+                    q.put({"type": "log", "text": f"{label_prefix} cancelled by user."})
+                    return 2, copied, None
+                planned += len(pending)
+                if hasher is not None:
+                    hasher.update(pending)
+                fdst.write(pending)
+                copied += len(pending)
+                _emit_progress()
+                nxt = _next_limit()
+                if nxt <= 0:
+                    break
+                pending = fsrc.read(nxt)
             if cancel_event is not None and cancel_event.is_set():
                 fdst.flush()
                 q.put({"type": "log", "text": f"{label_prefix} cancelled by user."})
-                return 2, copied, (hasher.hexdigest() if hasher is not None else None)
-            to_read = block_size
-            if cap_bytes:
-                remaining = cap_bytes - copied
-                if remaining <= 0:
+                return 2, copied, None
+            fdst.seek(0)
+            fdst.write(first_chunk)
+            copied += len(first_chunk)
+            _emit_progress()
+        elif first_chunk:
+            fdst.write(first_chunk)
+            copied += len(first_chunk)
+            _emit_progress()
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    fdst.flush()
+                    q.put({"type": "log", "text": f"{label_prefix} cancelled by user."})
+                    return 2, copied, (hasher.hexdigest() if hasher is not None else None)
+                nxt = _next_limit()
+                if nxt <= 0:
                     break
-                to_read = min(block_size, remaining)
-            chunk = fsrc.read(to_read)
-            if not chunk:
-                break
-            if hasher is not None:
-                hasher.update(chunk)
-            fdst.write(chunk)
-            copied += len(chunk)
-
-            now = time.time()
-            emit = (int(copied / cap_bytes * 100) != last_pct if cap_bytes
-                    else (now - last_emit_t) >= 0.5)
-            if emit:
-                pct, label = _copy_progress_label(copied, cap_bytes,
-                                                   now - start_t, label_prefix)
-                last_pct, last_emit_t = pct, now
-                q.put({"type": "progress", "pct": pct, "label": label})
+                chunk = fsrc.read(nxt)
+                if not chunk:
+                    break
+                planned += len(chunk)
+                if hasher is not None:
+                    hasher.update(chunk)
+                fdst.write(chunk)
+                copied += len(chunk)
+                _emit_progress()
         fdst.flush()
     except Exception as exc:
         q.put({"type": "error", "text": f"{label_prefix} failed: {exc}"})
@@ -1391,7 +1455,9 @@ def _flash_write_image(h, img_path: str, img_bytes: int, disk_bytes: int,
     2 cancelled. Unlike _raw_block_copy this pads the final chunk with zeros
     up to the sector size (WriteFile on a raw disk rejects unaligned
     lengths, which broke any image whose size isn't a multiple of the sector
-    size) and treats a short write as an error."""
+    size) and treats a short write as an error. When the image spans more
+    than one block, the first block (sector 0 / MBR / GPT header) is written
+    last so Windows PnP does not mount partitions mid-flash."""
     hasher = hashlib.sha256()
     copied = 0
     start_t = time.time()
@@ -1399,28 +1465,55 @@ def _flash_write_image(h, img_path: str, img_bytes: int, disk_bytes: int,
     try:
         h.seek(0)
         with open(img_path, "rb", buffering=0) as f:
-            while copied < img_bytes:
+            first_chunk = f.read(min(_FLASH_BLOCK, img_bytes)) if img_bytes > 0 else b""
+            defer_first = bool(first_chunk) and len(first_chunk) < img_bytes
+            if defer_first:
+                hasher.update(first_chunk)
+                read_pos = len(first_chunk)
+                h.seek(len(first_chunk))
+            else:
+                read_pos = 0
+                if first_chunk:
+                    f.seek(0)
+
+            while read_pos < img_bytes:
                 if cancel_event is not None and cancel_event.is_set():
                     h.flush()
                     q.put({"type": "log", "text": "Flashing cancelled by user."})
                     return 2, copied, None
-                chunk = f.read(min(_FLASH_BLOCK, img_bytes - copied))
+                chunk = f.read(min(_FLASH_BLOCK, img_bytes - read_pos))
                 if not chunk:
-                    raise OSError(f"image ended early at {copied} of {img_bytes} bytes")
+                    raise OSError(f"image ended early at {read_pos} of {img_bytes} bytes")
                 hasher.update(chunk)
                 real = len(chunk)
                 pad = (-real) % _FLASH_ALIGN
-                if pad and disk_bytes and copied + real + pad > disk_bytes:
+                if pad and disk_bytes and read_pos + real + pad > disk_bytes:
                     pad = (-real) % 512      # image runs right up to the end of the disk
                 data = chunk + b"\0" * pad if pad else chunk
                 wrote = h.write(data)
                 if wrote != len(data):
-                    raise OSError(f"short write ({wrote} of {len(data)} bytes) at offset {copied}")
+                    raise OSError(f"short write ({wrote} of {len(data)} bytes) at offset {read_pos}")
+                read_pos += real
                 copied += real
                 pct, label = _copy_progress_label(copied, img_bytes,
                                                   time.time() - start_t, "Flashing")
                 if pct != last_pct:
                     last_pct = pct
+                    q.put({"type": "progress", "pct": pct, "label": label})
+
+            if defer_first:
+                if cancel_event is not None and cancel_event.is_set():
+                    h.flush()
+                    q.put({"type": "log", "text": "Flashing cancelled by user."})
+                    return 2, copied, None
+                h.seek(0)
+                wrote = h.write(first_chunk)
+                if wrote != len(first_chunk):
+                    raise OSError(f"short write ({wrote} of {len(first_chunk)} bytes) at offset 0")
+                copied += len(first_chunk)
+                pct, label = _copy_progress_label(copied, img_bytes,
+                                                  time.time() - start_t, "Flashing")
+                if pct != last_pct:
                     q.put({"type": "progress", "pct": pct, "label": label})
         h.flush()
     except Exception as exc:
@@ -1799,7 +1892,7 @@ def _run_flash_image_inner(body: dict, q: queue.Queue):
     live_fp = _guard_job_target(body, q, disk_num=disk_num, erase=True)
     if live_fp is None:
         return fail("Target disk identity or protection check failed.")
-    eff_drive_bytes = int(live_fp.get("size") or drive_bytes or 0)
+    eff_drive_bytes = fingerprint_size_bytes(live_fp) or drive_bytes or 0
     if eff_drive_bytes:
         cap_ok, cap_msg = validate_device_capacity(
             img_bytes, eff_drive_bytes, min_target_bytes=16 * 1024 * 1024, operation="Flash Image"
@@ -2022,8 +2115,13 @@ def run_clone_drive(body: dict, q: queue.Queue):
                     return _finish_clone(1, msg)
 
         tracker.mark_irreversible()
+        dst_letters = [l for l in (body.get("dstLetters") or []) if l]
         if str(dst_device).isdigit():
             _diskpart_clear_readonly(dst_device, q)
+            for letter in dst_letters:
+                pre_lock = _win32_lock_and_dismount_letter(letter, q)
+                if pre_lock is not None:
+                    pre_lock.close()
             log(f"Clearing the partition table on Disk {dst_device} ...")
             if _diskpart_clean_disk(dst_device, q) != 0:
                 msg = (f"Could not clear Disk {dst_device} with diskpart. Close Explorer "
@@ -2060,13 +2158,40 @@ def run_clone_drive(body: dict, q: queue.Queue):
                 log(msg, "error")
                 return _finish_clone(1, msg)
 
+        dst_handle = None
+        if str(dst_device).isdigit():
+            reason = ""
+            for _ in range(6):
+                dst_handle, reason = _open_and_verify_raw_disk_handle(
+                    dst_device, expected_serial,
+                    dst_bytes / (1024 ** 3) if dst_bytes else 0, q,
+                )
+                if dst_handle is not None:
+                    break
+                if "no longer matches" in reason or "appears to have shifted" in reason:
+                    break
+                time.sleep(1.0)
+            if dst_handle is None:
+                _release_disk_after_raw_write(token, q)
+                msg = reason or f"Could not open Disk {dst_device} for writing."
+                log(msg, "error")
+                return _finish_clone(1, msg)
+
         try:
             tracker.transition(JobPhase.EXECUTING, f"Cloning {src_phys} -> {dst_phys}")
-            rc, copied, src_hash = _raw_block_copy(
-                src_phys, dst_phys, q, cap_bytes=cap_bytes,
-                label_prefix="Cloning", compute_hash=verify,
-                cancel_event=cancel_event,
-            )
+            try:
+                rc, copied, src_hash = _raw_block_copy(
+                    src_phys, dst_phys, q, cap_bytes=cap_bytes,
+                    label_prefix="Cloning", compute_hash=verify,
+                    cancel_event=cancel_event, dst_handle=dst_handle,
+                )
+            finally:
+                if dst_handle is not None:
+                    try:
+                        dst_handle.close()
+                    except Exception:
+                        ignored()
+                    dst_handle = None
             tracker.source_sha256 = src_hash or ""
             if rc == 2:
                 log("Clone cancelled - the destination drive is now in an "

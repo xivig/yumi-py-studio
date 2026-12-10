@@ -483,6 +483,29 @@ class YumiApp(
 
         title_row = tk.Frame(self.progress_sec, bg=C["panel"])
         title_row.pack(fill="x", pady=(0, 4))
+        # Pack right-side controls first in their own container so long progress
+        # labels on the left can never overlap or push out Timer/Cancel/Copy/Diag.
+        right_box = tk.Frame(title_row, bg=C["panel"])
+        right_box.pack(side="right", padx=(8, 0))
+        self._prog_diag_btn = styled_button(
+            right_box, "Diagnostics…", self.open_diagnostics_dialog, small=True)
+        self._prog_diag_btn.pack(side="right", padx=(6, 0))
+        add_tooltip(self._prog_diag_btn, "Open searchable logs, error classification, operation audit history & export (Ctrl+D).")
+        self._prog_copy_btn = styled_button(
+            right_box, "Copy log", self._on_copy_diagnostics, small=True)
+        self._prog_copy_btn.pack(side="right", padx=(6, 0))
+        self._prog_timer_lbl = tk.Label(right_box, text="", bg=C["panel"], fg=C["muted"], font=UF(9))
+        add_tooltip(self._prog_copy_btn,
+                    "Copy this log plus your version, system and drive details to the clipboard, "
+                    "ready to paste into a bug report.")
+        self._prog_cancel_btn = styled_button(
+            right_box, "Cancel", self._on_cancel_job_click, danger=True, small=True)
+        add_tooltip(self._prog_cancel_btn,
+                    "Stop this operation now. The drive is left however far "
+                    "the copy got to - for Restore/Clone that means it "
+                    "likely needs to be run again (or Wipe & Format) before "
+                    "it's usable.")
+
         self._prog_status_dot = tk.Label(title_row, text="●", bg=C["panel"], fg=C["muted"],
                                          font=UF(8))
         self._prog_status_dot.pack(side="left", padx=(0, 6))
@@ -501,26 +524,9 @@ class YumiApp(
         )
         self._prog_pct_lbl = tk.Label(title_row, text="Idle",
                                       bg=C["panel"], fg=C["muted"],
-                                      font=UF(8, "bold"))
-        self._prog_pct_lbl.pack(side="left", padx=(10, 0))
-        self._prog_diag_btn = styled_button(
-            title_row, "Diagnostics…", self.open_diagnostics_dialog, small=True)
-        self._prog_diag_btn.pack(side="right", padx=(6, 0))
-        add_tooltip(self._prog_diag_btn, "Open searchable logs, error classification, operation audit history & export (Ctrl+D).")
-        self._prog_copy_btn = styled_button(
-            title_row, "Copy log", self._on_copy_diagnostics, small=True)
-        self._prog_copy_btn.pack(side="right")
-        self._prog_timer_lbl = tk.Label(title_row, text="", bg=C["panel"], fg=C["muted"], font=UF(9))
-        add_tooltip(self._prog_copy_btn,
-                    "Copy this log plus your version, system and drive details to the clipboard, "
-                    "ready to paste into a bug report.")
-        self._prog_cancel_btn = styled_button(
-            title_row, "Cancel", self._on_cancel_job_click, danger=True, small=True)
-        add_tooltip(self._prog_cancel_btn,
-                    "Stop this operation now. The drive is left however far "
-                    "the copy got to - for Restore/Clone that means it "
-                    "likely needs to be run again (or Wipe & Format) before "
-                    "it's usable.")
+                                      font=UF(8, "bold"), anchor="w", width=1)
+        self._prog_pct_lbl.pack(side="left", padx=(10, 0), fill="x", expand=True)
+        self._prog_pct_lbl.bind("<Configure>", lambda _e: self._fit_prog_pct_text(), add="+")
         # Outcome card with next steps, shown when a job ends (see _show_finish_card).
         self._finish_card = tk.Frame(self.progress_sec, bg=C["panel2"], highlightthickness=1,
                                      highlightbackground=C["border"])

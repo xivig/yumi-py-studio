@@ -1,4 +1,4 @@
-# YUMI Py Studio — Your Universal Multiboot Installer (v1.1.17)
+# YUMI Py Studio — Your Universal Multiboot Installer (v1.1.18)
 
 > **Unofficial Community Fork & Enhanced Edition** based on official **YUMI Py v1.1.16** ([yumiusb.com/yumi_py](https://yumiusb.com/yumi_py/)).  
 > Full credit for the original YUMI / YUMI Py architecture, Ventoy integration, PendriveLinux OS boot support, and distribution catalog belongs to the upstream **YUMI Project**.
@@ -82,7 +82,7 @@ These scripts automatically detect Python 3.9+ (`py -3.9`, `py -3`, or `python`)
 
 ## Credits, Attribution & Licensing (GNU GPLv2)
 
-This repository is an independent modified distribution (**v1.1.17**) forked from official **YUMI Py v1.1.16** (`https://yumiusb.com/yumi_py/`). In accordance with **GNU General Public License v2** (`license.txt` and `YUMI-Copying.txt`):
+This repository is an independent modified distribution (**v1.1.18**) forked from official **YUMI Py v1.1.16** (`https://yumiusb.com/yumi_py/`). In accordance with **GNU General Public License v2** (`license.txt` and `YUMI-Copying.txt`):
 
 - **Original Work Credit**: All core YUMI / YUMI exFAT / YUMI Py design and original code remain credited to the YUMI Project (`https://yumiusb.com/yumi_py/`).
 - **Major Modifications in v1.1.17** (see `CHANGELOG.md` for full details): Windows 11-inspired Studio UI (`Dashboard`, collapsible `WORKSPACE` sidebar, anti-aliased rounded components & Light/Dark themes), `yumi/` package modularization, LAN Share HTTP(S)/TLS + localhost-only WebSocket relay security & pinned noVNC SHA-256 verification, strict QEMU & Ventoy SHA-256 archive validation, formal job state machine & operation audit trail, pre-clean/pre-command physical drive identity reconfirmation across destructive operations, and a 56-test automated mocked/loopback/temp-image verification suite.

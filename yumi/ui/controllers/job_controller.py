@@ -128,16 +128,24 @@ class JobControllerMixin:
                                "You'll be asked to confirm.")
 
     def _tick_job_timer(self, token: int = 0):
-        """Once a second while a job runs: elapsed time and a plain-words phase."""
+        """Once a second while a job runs: elapsed time (and distinct phase if any)."""
         if self._job_queue is None or token != getattr(self, "_job_timer_token", 0):
             return
         lbl = getattr(self, "_prog_timer_lbl", None)
         if lbl is not None:
             el = _fmt_elapsed(time.time() - getattr(self, "_job_started_at", time.time()))
             phase = getattr(self, "_job_phase", "")
-            lbl.configure(text=f"{phase}  \u00b7  {el}" if phase else el, fg=C["muted"])
+            stage_lbl = getattr(self, "_prog_stage_lbl", None)
+            stage_txt = ""
+            if stage_lbl is not None:
+                try:
+                    stage_txt = str(stage_lbl.cget("text") or "")
+                except Exception:
+                    stage_txt = ""
+            show_phase = bool(phase) and phase.strip().upper() != stage_txt.strip().upper()
+            lbl.configure(text=f"{phase}  \u00b7  {el}" if show_phase else el, fg=C["muted"])
             if not lbl.winfo_manager():
-                lbl.pack(side="right", padx=(0, 8), before=self._prog_copy_btn)
+                lbl.pack(side="right", padx=(0, 6))
         self.after(1000, lambda: self._tick_job_timer(token))
 
     def _hide_finish_card(self):
@@ -260,7 +268,11 @@ class JobControllerMixin:
             self._job_cancel_event = threading.Event()
             body = dict(body, cancel_event=self._job_cancel_event)
             self._prog_cancel_btn.configure(state="normal", text="Cancel")
-            self._prog_cancel_btn.pack(side="right", padx=(0, 6))
+            timer_lbl = getattr(self, "_prog_timer_lbl", None)
+            if timer_lbl is not None and timer_lbl.winfo_manager():
+                self._prog_cancel_btn.pack(side="right", padx=(6, 0), before=timer_lbl)
+            else:
+                self._prog_cancel_btn.pack(side="right", padx=(6, 0))
         else:
             self._job_cancel_event = None
             self._prog_cancel_btn.pack_forget()
@@ -269,7 +281,7 @@ class JobControllerMixin:
         self._prog_title_lbl.configure(text=title, fg=C["text"])
         if hasattr(self, "_prog_status_dot"):
             self._prog_status_dot.configure(fg=C["accent"])
-        self._prog_pct_lbl.configure(text="")
+        self._set_prog_pct_text("")
         self._prog_bar.place(relwidth=0)
         self._prog_bar.configure(bg=C["accent"])
         self._prog_log.configure(state="normal")
@@ -327,7 +339,7 @@ class JobControllerMixin:
             self._prog_stage_lbl.configure(text="IDLE", bg=C["panel2"], fg=C["muted"])
         if hasattr(self, "_prog_verify_lbl"):
             self._prog_verify_lbl.pack_forget()
-        self._prog_pct_lbl.configure(text="Idle")
+        self._set_prog_pct_text("Idle")
         self._prog_bar.place(relwidth=0)
         self._prog_bar.configure(bg=C["accent"])
         self._prog_cancel_btn.pack_forget()
@@ -337,17 +349,61 @@ class JobControllerMixin:
         self._prog_log.configure(state="disabled")
         self._prog_has_placeholder = True
 
+    def _set_prog_pct_text(self, text: str):
+        self._prog_pct_full_text = text or ""
+        self._fit_prog_pct_text()
+
+    def _fit_prog_pct_text(self):
+        lbl = getattr(self, "_prog_pct_lbl", None)
+        if lbl is None:
+            return
+        full = getattr(self, "_prog_pct_full_text", None)
+        if full is None:
+            full = str(lbl.cget("text") or "")
+        if not full:
+            lbl.configure(text="")
+            return
+        try:
+            avail = lbl.winfo_width()
+        except Exception:
+            avail = 0
+        if avail <= 24:
+            shown = full if len(full) <= 70 else full[:67].rstrip() + "\u2026"
+            if lbl.cget("text") != shown:
+                lbl.configure(text=shown)
+            return
+        try:
+            import tkinter.font as tkfont
+            fnt = tkfont.Font(font=lbl.cget("font"))
+            max_px = max(20, avail - 4)
+            if fnt.measure(full) <= max_px:
+                shown = full
+            else:
+                ell = "\u2026"
+                lo, hi = 0, len(full)
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    cand = full[:mid].rstrip() + ell
+                    if fnt.measure(cand) <= max_px:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                shown = (full[:lo].rstrip() + ell) if lo > 0 else ell
+        except Exception:
+            shown = full if len(full) <= 70 else full[:67].rstrip() + "\u2026"
+        if lbl.cget("text") != shown:
+            lbl.configure(text=shown)
+
     def _prog_append(self, text: str, typ: str, pct: Optional[int], rc: int = 0,
                      label: Optional[str] = None):
         if pct is not None:
             self._prog_bar.place(relwidth=min(pct / 100, 1.0))
             self._prog_pct_val = pct
-            self._prog_pct_lbl.configure(text=f"{pct}%")
+            self._set_prog_pct_text(f"{pct}%")
         if label:
             # e.g. "ubuntu.iso ... 123/4500 MB" - jobs have always sent this, but it was never shown
-            shown = label if len(label) <= 70 else label[:67] + "\u2026"
             lead = f"{self._prog_pct_val}%  " if getattr(self, "_prog_pct_val", None) is not None else ""
-            self._prog_pct_lbl.configure(text=lead + shown)
+            self._set_prog_pct_text(lead + label)
         if text and self._job_queue is not None and typ != "done":
             phase = _job_phase_for(text)
             if phase:
@@ -381,7 +437,7 @@ class JobControllerMixin:
             self._prog_bar.configure(bg=done_color)
             if hasattr(self, "_prog_status_dot"):
                 self._prog_status_dot.configure(fg=done_color)
-            self._prog_pct_lbl.configure(text=done_text)
+            self._set_prog_pct_text(done_text)
             self._prog_cancel_btn.pack_forget()
             self._job_cancel_event = None
             self.install_btn.configure(state="normal")

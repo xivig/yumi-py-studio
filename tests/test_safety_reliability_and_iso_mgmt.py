@@ -89,8 +89,14 @@ class TestJobStateMachineAndAuditTrail(unittest.TestCase):
 
     def test_recovery_guidance_distinguishes_recoverable_and_irreversible(self):
         rec = job_state.recovery_guidance("install_iso", "failed")
+        pre_wipe = job_state.recovery_guidance("wipe_drive", "failed", irreversible_reached=False)
+        pre_prep = job_state.recovery_guidance("prepare_install", "failed", irreversible_reached=False)
         irrev = job_state.recovery_guidance("wipe_drive", "failed", irreversible_reached=True)
         self.assertIn("recoverable", rec.lower())
+        self.assertNotIn("irreversible", pre_wipe.lower())
+        self.assertIn("no disk contents changed", pre_wipe.lower())
+        self.assertNotIn("irreversible", pre_prep.lower())
+        self.assertIn("no disk contents changed", pre_prep.lower())
         self.assertIn("irreversible", irrev.lower())
 
 
@@ -122,6 +128,25 @@ class TestSafetyCapacityLayoutDryRunAndDisconnect(unittest.TestCase):
             actual_fstype="exFAT",
         )
         self.assertTrue(lay_ok)
+
+        # Native Windows/Linux layout helpers return List[Tuple[start, length]]
+        self.assertTrue(
+            job_state.validate_partition_layout(
+                [(1048576, 16 * 1024**3)],
+                expected_min_partitions=1,
+            )[0]
+        )
+        self.assertTrue(
+            job_state.validate_partition_layout(
+                [(1048576, 16 * 1024**3), (16 * 1024**3 + 1048576, 32 * 1024**2)],
+                expected_min_partitions=2,
+            )[0]
+        )
+        self.assertFalse(job_state.validate_partition_layout([], expected_min_partitions=1)[0])
+        self.assertFalse(job_state.validate_partition_layout(None, expected_min_partitions=1)[0])
+        self.assertEqual(job_state.fingerprint_size_bytes({"size_bytes": 16 * 1024**3}), 16 * 1024**3)
+        self.assertEqual(job_state.fingerprint_size_bytes({"size": 8 * 1024**3}), 8 * 1024**3)
+        self.assertEqual(job_state.fingerprint_size_bytes({}), 0)
 
     def test_dry_run_mode_never_executes_writes(self):
         q = queue.Queue()
@@ -401,6 +426,74 @@ class TestIsoDownloadManagementAndMirrors(unittest.TestCase):
             jobs.run_wipe({"device": "Z:", "fs": "exFAT", "label": "YUMI"}, q3)
         msgs3 = _drain(q3)
         self.assertTrue(any(m.get("type") == "done" and m.get("rc") == 1 for m in msgs3))
+
+        # 4. Real fingerprint ("size_bytes") and tuple layout pass wipe validation cleanly
+        q4 = queue.Queue()
+        real_fp = {"disk": "9", "size_bytes": 16 * 1024**3, "model": "MockUSB", "serial": "SER123"}
+
+        class _FakeProcOk:
+            returncode = 0
+            def __init__(self):
+                self.stdout = iter(["DiskPart succeeded.\n"])
+            def wait(self): return 0
+
+        with mock.patch("yumi_engine.jobs.IS_WINDOWS", True), \
+             mock.patch("yumi_engine.jobs._guard_job_target", return_value=real_fp), \
+             mock.patch("yumi_engine.jobs._win32_lock_and_dismount_letter", return_value=None), \
+             mock.patch("yumi_engine.jobs._check_target", return_value=(True, "ok", real_fp)), \
+             mock.patch("yumi_engine.jobs._wait_for_disk_volume", return_value=True), \
+             mock.patch("yumi_engine.jobs._popen", side_effect=lambda *a, **kw: _FakeProcOk()), \
+             mock.patch("yumi_engine.jobs._windows_partition_layout", return_value=[(1048576, 16 * 1024**3)]):
+            jobs.run_wipe({"device": "Z:", "fs": "exFAT", "label": "YUMI"}, q4)
+        msgs4 = _drain(q4)
+        self.assertTrue(any(m.get("type") == "done" and m.get("rc") == 0 for m in msgs4), msgs4)
+
+        # 5. Zero-byte capacity failure aborts before diskpart and never claims sectors were modified
+        q5 = queue.Queue()
+        zero_fp = {"disk": "9", "size_bytes": 0, "model": "MockUSB", "serial": "SER123"}
+        with mock.patch("yumi_engine.jobs.IS_WINDOWS", True), \
+             mock.patch("yumi_engine.jobs._guard_job_target", return_value=zero_fp), \
+             mock.patch("yumi_engine.jobs._popen") as mock_dp5:
+            jobs.run_wipe({"device": "Z:", "fs": "exFAT", "label": "YUMI"}, q5)
+        mock_dp5.assert_not_called()
+        msgs5 = _drain(q5)
+        self.assertTrue(any(m.get("type") == "done" and m.get("rc") == 1 for m in msgs5))
+        self.assertFalse(any("IRREVERSIBLE OPERATION" in (m.get("text") or "") for m in msgs5))
+
+    def test_prepare_drive_uses_size_bytes_and_handles_prewrite_failure_cleanly(self):
+        import zipfile
+        tools_dir = self.root / "YUMI4Windows" / "tools"
+        tools_dir.mkdir(parents=True)
+        vzip = tools_dir / "ventoy-1.1.19-windows.zip"
+        with zipfile.ZipFile(vzip, "w") as zf:
+            zf.writestr("ventoy-1.1.19/Ventoy2Disk.exe", b"MZ")
+
+        # 1. Real Windows fingerprint ("size_bytes") passes capacity check in dry-run
+        q1 = queue.Queue()
+        real_fp = {"disk": "9", "size_bytes": 16 * 1024**3, "model": "MockUSB", "serial": "SER123"}
+        with mock.patch("yumi_engine.jobs.IS_WINDOWS", True), \
+             mock.patch("yumi_engine.jobs.BASE_DIR", self.root), \
+             mock.patch("yumi_engine.jobs.is_elevated", return_value=True), \
+             mock.patch("yumi_engine.jobs._guard_job_target", return_value=real_fp), \
+             mock.patch("yumi_engine.jobs.resolve_prepare_mode_ex", return_value=("install", "clean")):
+            jobs.run_prepare({"device": "Z:", "mode": "install", "dry_run": True}, q1)
+        msgs1 = _drain(q1)
+        self.assertTrue(any(m.get("type") == "done" and m.get("rc") == 0 for m in msgs1), msgs1)
+
+        # 2. Zero capacity fails cleanly before Ventoy2Disk without claiming irreversible disk modification
+        q2 = queue.Queue()
+        zero_fp = {"disk": "9", "size_bytes": 0, "model": "MockUSB", "serial": "SER123"}
+        with mock.patch("yumi_engine.jobs.IS_WINDOWS", True), \
+             mock.patch("yumi_engine.jobs.BASE_DIR", self.root), \
+             mock.patch("yumi_engine.jobs.is_elevated", return_value=True), \
+             mock.patch("yumi_engine.jobs._guard_job_target", return_value=zero_fp), \
+             mock.patch("yumi_engine.jobs.resolve_prepare_mode_ex", return_value=("install", "clean")), \
+             mock.patch("yumi_engine.jobs._popen") as mock_v2d:
+            jobs.run_prepare({"device": "Z:", "mode": "install"}, q2)
+        mock_v2d.assert_not_called()
+        msgs2 = _drain(q2)
+        self.assertTrue(any(m.get("type") == "done" and m.get("rc") == 1 for m in msgs2))
+        self.assertFalse(any("IRREVERSIBLE OPERATION" in (m.get("text") or "") for m in msgs2))
 
     def test_restore_flash_and_clone_enforce_preclean_reconfirmation_and_cancel_state(self):
         import threading

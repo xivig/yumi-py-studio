@@ -1,4 +1,4 @@
-# Reproducible Build & Release Verification Guide (YUMI Py v1.1.17)
+# Reproducible Build & Release Verification Guide (YUMI Py v1.1.18)
 
 ## 1. Prerequisites
 - Python 3.11 or 3.12 with Tkinter (`python -m tkinter` opens cleanly).
@@ -29,12 +29,12 @@ python -m unittest discover -s tests -v
   ```cmd
   build-onefile.bat
   ```
-  Outputs `dist\yumi_py-1.1.17.exe` with `yumi`, `yumi_engine`, `fetch_qemu`, and required assets bundled.
+  Outputs `dist\yumi_py-1.1.18.exe` with `yumi`, `yumi_engine`, `fetch_qemu`, and required assets bundled.
 - **Windows (Nuitka standalone folder)**:
   ```cmd
   scripts\build\build-standalone.bat
   ```
-  Outputs `dist\yumi_gui.dist\yumi_py-1.1.17.exe`.
+  Outputs `dist\yumi_gui.dist\yumi_py-1.1.18.exe`.
 - **Windows (PyInstaller one-file EXE)**:
   ```cmd
   scripts\build\build-pyinstaller.bat

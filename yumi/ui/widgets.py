@@ -768,7 +768,7 @@ class RoundedCard(tk.Frame):
         else:
             cv.create_rectangle(0, 0, w - 1, h - 1, fill=self._fill, outline=self._border)
         try:
-            cv.lower(self.body)
+            self.body.lift()
         except Exception:
             ignored()
 

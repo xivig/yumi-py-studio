@@ -25,6 +25,7 @@ class TestCrossPlatformCompatibility(unittest.TestCase):
     def test_version_parsing_and_sudo_script_quoting(self):
         import queue
         self.assertEqual(yumi.ui.system_helpers._parse_version("1.1.17"), (1, 1, 17))
+        self.assertEqual(yumi.ui.system_helpers._parse_version("1.1.18"), (1, 1, 18))
         self.assertEqual(yumi.ui.system_helpers._parse_version("1.10.2-rc1"), (1, 10, 2))
         q = queue.Queue()
         mock_proc = mock.MagicMock()

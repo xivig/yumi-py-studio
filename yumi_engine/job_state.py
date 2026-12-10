@@ -19,7 +19,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 
 from yumi_engine.core import SETTINGS_PATH
 from yumi_engine.errlog import ignored
@@ -94,7 +94,6 @@ def recovery_guidance(
 ) -> str:
     """Return operation-specific rollback/recovery guidance that clearly separates
     recoverable staging failures from irreversible disk overwrites."""
-    recoverable = is_operation_recoverable(operation) and not irreversible_reached
     if outcome == "dry_run":
         kind = "recoverable" if OPERATION_RECOVERABILITY.get(operation, False) else "IRREVERSIBLE once writes begin"
         return f"Dry-run completed ({kind}); no disk sectors or files were modified."
@@ -123,7 +122,10 @@ def recovery_guidance(
             )
         return "Validation aborted before modifying the bootloader; the drive was left untouched."
 
-    if not recoverable or irreversible_reached:
+    if outcome == "completed":
+        return f"Operation completed cleanly ({operation})."
+
+    if irreversible_reached:
         return (
             f"IRREVERSIBLE OPERATION ({operation}): partition tables or raw sectors were modified. "
             "YUMI cannot automatically roll back overwritten sectors on this disk. Do not write "
@@ -132,6 +134,8 @@ def recovery_guidance(
         )
 
     extra = f" Details: {details}" if details else ""
+    if outcome == "cancelled":
+        return f"Cancelled before any destructive write ({operation}); no disk contents changed.{extra}"
     return f"Validation failed before any destructive write ({operation}); no disk contents changed.{extra}"
 
 
@@ -386,6 +390,22 @@ class JobTracker:
         )
 
 
+def fingerprint_size_bytes(fp: Optional[dict]) -> int:
+    """Return byte capacity from a Windows/Linux fingerprint dict (or 0 if unknown)."""
+    if not isinstance(fp, dict):
+        return 0
+    for key in ("size_bytes", "size", "Size"):
+        val = fp.get(key)
+        if val not in (None, "", 0, "0"):
+            try:
+                parsed = int(val)
+                if parsed > 0:
+                    return parsed
+            except (TypeError, ValueError):
+                pass
+    return 0
+
+
 def validate_device_capacity(
     source_bytes: int,
     target_bytes: int,
@@ -413,7 +433,7 @@ def validate_device_capacity(
 
 
 def validate_partition_layout(
-    layout: Optional[dict],
+    layout: Optional[Union[dict, list, tuple]],
     *,
     expected_min_partitions: int = 1,
     expected_fstype: Optional[str] = None,
@@ -421,17 +441,32 @@ def validate_partition_layout(
     require_nonempty_partition: bool = True,
 ) -> Tuple[bool, str]:
     """Validate partition table structure and filesystem after formatting/prepare."""
-    if not layout or not isinstance(layout, dict):
+    if layout is None:
         return False, "Post-format validation failed: partition layout could not be read back."
-    parts = layout.get("partitions")
-    if parts is None:
-        parts = layout.get("parts", [])
+    if isinstance(layout, dict):
+        if not layout:
+            return False, "Post-format validation failed: partition layout could not be read back."
+        parts = layout.get("partitions")
+        if parts is None:
+            parts = layout.get("parts", [])
+    elif isinstance(layout, (list, tuple)):
+        parts = list(layout)
+    else:
+        return False, "Post-format validation failed: partition layout could not be read back."
     if len(parts) < expected_min_partitions:
         return False, (
             f"Post-format validation failed: expected at least {expected_min_partitions} "
             f"partition(s), found {len(parts)}."
         )
-    if require_nonempty_partition and not any((p.get("size") or 0) > 0 for p in parts):
+
+    def _part_size(p: Any) -> int:
+        if isinstance(p, dict):
+            return int(p.get("size") or p.get("length") or 0)
+        if isinstance(p, (tuple, list)) and len(p) >= 2:
+            return int(p[1] or 0)
+        return 0
+
+    if require_nonempty_partition and not any(_part_size(p) > 0 for p in parts):
         return False, "Post-format validation failed: all partitions report zero size."
     if expected_fstype and actual_fstype:
         if expected_fstype.strip().lower() != actual_fstype.strip().lower():

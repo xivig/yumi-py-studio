@@ -85,6 +85,118 @@ class TestBackupAndRestoreDisposableFiles(unittest.TestCase):
         )
         self.assertFalse(mismatch)
 
+    def test_raw_block_copy_defer_head_writes_sector_zero_last_and_protects_cancel(self):
+        class _RecordingEndpoint:
+            def __init__(self, buf: bytearray):
+                self.buf = buf
+                self.pos = 0
+                self.write_offsets: list[int] = []
+                self.flushed = False
+
+            def seek(self, pos: int):
+                self.pos = pos
+
+            def write(self, data: bytes) -> int:
+                self.write_offsets.append(self.pos)
+                end = self.pos + len(data)
+                if end > len(self.buf):
+                    self.buf.extend(b"\x00" * (end - len(self.buf)))
+                self.buf[self.pos:end] = data
+                self.pos = end
+                return len(data)
+
+            def flush(self):
+                self.flushed = True
+
+            def close(self):
+                pass
+
+        q = queue.Queue()
+        buf = bytearray(len(self.payload))
+        ep = _RecordingEndpoint(buf)
+        rc, copied, sha_hex = imaging._raw_block_copy(
+            str(self.source_disk),
+            "ignored",
+            q,
+            cap_bytes=len(self.payload),
+            label_prefix="Clone",
+            block_size=4096,
+            compute_hash=True,
+            dst_handle=ep,
+            defer_head=True,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(copied, len(self.payload))
+        self.assertEqual(sha_hex, hashlib.sha256(self.payload).hexdigest())
+        self.assertEqual(bytes(buf), self.payload)
+        self.assertGreater(len(ep.write_offsets), 1)
+        self.assertEqual(ep.write_offsets[0], 4096)
+        self.assertEqual(ep.write_offsets[-1], 0)
+        self.assertTrue(ep.flushed)
+
+        # Cancelled mid-copy: sector 0 must still be zeros (uncommitted)
+        import threading
+        ev = threading.Event()
+        buf2 = bytearray(len(self.payload))
+
+        class _CancellingEndpoint(_RecordingEndpoint):
+            def write(self, data: bytes) -> int:
+                res = super().write(data)
+                ev.set()
+                return res
+
+        ep2 = _CancellingEndpoint(buf2)
+        rc2, copied2, sha2 = imaging._raw_block_copy(
+            str(self.source_disk),
+            "ignored",
+            queue.Queue(),
+            cap_bytes=len(self.payload),
+            label_prefix="Clone",
+            block_size=4096,
+            compute_hash=True,
+            cancel_event=ev,
+            dst_handle=ep2,
+            defer_head=True,
+        )
+        self.assertEqual(rc2, 2)
+        self.assertIsNone(sha2)
+        self.assertEqual(bytes(buf2[:4096]), b"\x00" * 4096)
+        self.assertNotIn(0, ep2.write_offsets)
+
+    def test_flash_write_image_defers_sector_zero_for_multiblock_images(self):
+        img = self.root / "multiblock.img"
+        payload = (b"BOOT-MBR-AND-PART-" * 2048) + (b"TAIL-DATA-" * 1024)
+        img.write_bytes(payload)
+        buf = bytearray(len(payload) + 4096)
+        write_offsets: list[int] = []
+
+        class _FakeHandle:
+            def __init__(self):
+                self.pos = 0
+            def seek(self, pos: int):
+                self.pos = pos
+            def write(self, data: bytes) -> int:
+                write_offsets.append(self.pos)
+                end = self.pos + len(data)
+                buf[self.pos:end] = data
+                self.pos = end
+                return len(data)
+            def flush(self):
+                pass
+
+        with mock.patch("yumi_engine.imaging._FLASH_BLOCK", 4096), \
+             mock.patch("yumi_engine.imaging._FLASH_ALIGN", 512):
+            rc, written, sha_hex = imaging._flash_write_image(
+                _FakeHandle(), str(img), len(payload), len(buf), queue.Queue()
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(written, len(payload))
+        self.assertEqual(sha_hex, hashlib.sha256(payload).hexdigest())
+        self.assertEqual(bytes(buf[:len(payload)]), payload)
+        self.assertGreater(len(write_offsets), 1)
+        self.assertEqual(write_offsets[0], 4096)
+        self.assertEqual(write_offsets[-1], 0)
+
 
 class TestPartitioningAndFormattingPlans(unittest.TestCase):
     def test_linux_reserved_space_script_and_windows_layout_parsing(self):

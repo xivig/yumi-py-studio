@@ -15,7 +15,7 @@ from yumi_engine.core import (
 )
 from yumi_engine.drives import yumi_root
 
-APP_VERSION = "1.1.17"
+APP_VERSION = "1.1.18"
 GITHUB_REPO = "xivig/yumi-py-studio"
 REPO_DESCRIPTION = (
     "Cross-platform multiboot USB creator (Ventoy + PendriveLinux) — "

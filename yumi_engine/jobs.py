@@ -15,6 +15,7 @@ from .job_state import (  # noqa: F401
     JobStateStore,
     JobTracker,
     compute_file_sha256,
+    fingerprint_size_bytes,
     get_default_audit_trail,
     independent_verify_file,
     load_incomplete_jobs,
@@ -1814,9 +1815,9 @@ def run_prepare(body: dict, q: queue.Queue):
         res_mb_val = int(reserve_mb) if reserve_mb.isdigit() else 0
         cap_ok, cap_msg = validate_device_capacity(
             0,
-            int(live_fp.get("size") or 0),
+            fingerprint_size_bytes(live_fp),
             min_target_bytes=256 * 1024 * 1024,
-            reserve_bytes=res_mb_val * 1024 * 1024 + 64 * 1024 * 1024,
+            reserve_bytes=(0 if mode == "update" else res_mb_val * 1024 * 1024 + 64 * 1024 * 1024),
             operation="Prepare Drive",
         )
         if not cap_ok:
@@ -1916,9 +1917,9 @@ def run_prepare(body: dict, q: queue.Queue):
             res_mb_val = int(reserve_mb) if reserve_mb.isdigit() else 0
             cap_ok, cap_msg = validate_device_capacity(
                 0,
-                int((live_fp or {}).get("size") or 0),
+                fingerprint_size_bytes(live_fp),
                 min_target_bytes=256 * 1024 * 1024,
-                reserve_bytes=res_mb_val * 1024 * 1024 + 64 * 1024 * 1024,
+                reserve_bytes=(0 if mode == "update" else res_mb_val * 1024 * 1024 + 64 * 1024 * 1024),
                 operation="Prepare Drive",
             )
             if not cap_ok:
@@ -2233,7 +2234,12 @@ def run_prepare(body: dict, q: queue.Queue):
                             log(why_lay, "error")
                             rc = 1
                         else:
-                            log(f"Partition layout verified ({len(post_layout.get('partitions') or [])} partitions present).", "success")
+                            part_count = (
+                                len(post_layout.get("partitions") or post_layout.get("parts") or [])
+                                if isinstance(post_layout, dict)
+                                else len(post_layout or [])
+                            )
+                            log(f"Partition layout verified ({part_count} partitions present).", "success")
                 except Exception as exc:
                     log(f"Partition layout verification skipped: {exc}", "warn")
 
@@ -2860,8 +2866,11 @@ def _is_our_default(value: str, data_path: str) -> bool:
 
 def _read_appnd(data_path: str) -> dict:
     out: dict = {}
+    appnd_path = os.path.join(data_path, "APPND")
+    if not os.path.isfile(appnd_path):
+        return out
     try:
-        with open(os.path.join(data_path, "APPND"), encoding="utf-8", errors="replace") as f:
+        with open(appnd_path, encoding="utf-8", errors="replace") as f:
             for line in f:
                 line = line.strip()
                 if line and not line.startswith("#") and "=" in line:
@@ -3871,7 +3880,7 @@ def run_wipe(body: dict, q: queue.Queue):
         if live_fp is None:
             return _finish_wipe(1, err_msg="Drive target identity check failed")
         cap_ok, cap_msg = validate_device_capacity(
-            0, int(live_fp.get("size") or 0), min_target_bytes=64 * 1024 * 1024, operation="Wipe Drive"
+            0, fingerprint_size_bytes(live_fp), min_target_bytes=64 * 1024 * 1024, operation="Wipe Drive"
         )
         if not cap_ok:
             log(cap_msg, "error")
@@ -4033,7 +4042,7 @@ def run_wipe(body: dict, q: queue.Queue):
     if live_fp is None:
         return _finish_wipe(1, err_msg="Drive target identity check failed")
     cap_ok, cap_msg = validate_device_capacity(
-        0, int(live_fp.get("size") or 0), min_target_bytes=64 * 1024 * 1024, operation="Wipe Drive"
+        0, fingerprint_size_bytes(live_fp), min_target_bytes=64 * 1024 * 1024, operation="Wipe Drive"
     )
     if not cap_ok:
         log(cap_msg, "error")

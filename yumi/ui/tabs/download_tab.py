@@ -773,7 +773,7 @@ class DownloadTabMixin:
             self._prog_bar.configure(bg=bar_color)
             self._prog_bar.place(relwidth=rel)
         if shown.get("text") != new["text"]:
-            self._prog_pct_lbl.configure(text=text)
+            self._set_prog_pct_text(text)
         self._autodl_prog_shown = new
 
     def _queue_indicator_tick(self):
