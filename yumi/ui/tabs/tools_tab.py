@@ -141,6 +141,7 @@ class ToolsTabMixin:
         _scroll_outer, canvas, inner, _sync_scroll = _make_scrollable_container(f, bg=C["bg"])
 
         self.verify_backup_var = BooleanVar(value=bool(_SETTINGS.get("verify_default", True)))
+        self.fast_backup_var   = BooleanVar(value=True)
         self.verify_write_var  = BooleanVar(value=True)
         self.verify_clone_var  = BooleanVar(value=bool(_SETTINGS.get("verify_default", True)))
         self.fast_clone_var    = BooleanVar(value=True)
@@ -248,8 +249,8 @@ class ToolsTabMixin:
                     anchor="w", fill="x", padx=14)
             return box
 
-        def make_check(parent, text, var):
-            tk.Checkbutton(parent, text=text, variable=var, bg=C["panel"], fg=C["text"],
+        def make_check(parent, text, var, command=None):
+            tk.Checkbutton(parent, text=text, variable=var, command=command, bg=C["panel"], fg=C["text"],
                            activebackground=C["panel"], activeforeground=C["text"],
                            selectcolor=C["panel2"], font=UF(9), bd=0, highlightthickness=0,
                            cursor="hand2", anchor="w", justify="left", wraplength=520).pack(
@@ -258,21 +259,25 @@ class ToolsTabMixin:
         # ── 1. Save a copy ─────────────────────────────────────────────────────
         save_box = make_card(
             "Save a copy of this drive", "SAFE · READ-ONLY", "success",
-            "Saves the whole drive - partitions, boot setup and files - to one image "
-            "file you can restore later.")
+            "Saves files & folders as a compact .zip backup (fast), or a full "
+            "sector-by-sector .img copy you can restore later.")
         tk.Label(save_box, textvariable=self._dt_backup_size_var, bg=C["panel"],
                  fg=C["muted"], font=UF(9), anchor="w", justify="left").pack(
             anchor="w", padx=14)
-        make_check(save_box, "Check the saved file afterwards (takes about twice as long)",
+        make_check(save_box,
+                   "Fast backup — save files & folders only as .zip (skips empty disk space)",
+                   self.fast_backup_var,
+                   command=self._refresh_tools_backup_size)
+        make_check(save_box, "Check the saved file afterwards (verifies files or full image)",
                    self.verify_backup_var)
         self._lockable(styled_button(save_box, "Save Copy…", self.on_backup_click,
                       accent=True)).pack(anchor="w", padx=14, pady=(10, 12))
 
         # ── 2. Write an image ──────────────────────────────────────────────────
         write_box = make_card(
-            "Write an image to this drive", "ERASES THE WHOLE DISK", "danger",
-            "Puts an .iso or .img file (or a .xz/.gz/.zst-compressed one) onto the drive exactly as it is. Use it for a "
-            "standalone bootable drive, or to restore a copy saved above.")
+            "Write an image or restore backup", "ERASES THE WHOLE DISK", "danger",
+            "Writes an .iso/.img (or .xz/.gz/.zst) disk image, or restores a .zip file backup "
+            "saved above onto this drive.")
         hint_row = tk.Frame(write_box, bg=C["panel"])
         hint_row.pack(anchor="w", fill="x", padx=14, pady=(6, 0))
         tk.Label(hint_row, text="Want to keep your YUMI drive and add an ISO alongside "
@@ -379,9 +384,34 @@ class ToolsTabMixin:
         self._dt_drive_lbl.configure(text=name, fg=C["text"])
         self._dt_drive_sub.configure(
             text=f"{size_txt}  ·  {kind}  ·  change it from the list on the left")
-        self._dt_backup_size_var.set(
-            f"The file will be about {total:.1f} GB - the same size as the drive, "
-            "not just the data on it." if total else "")
+        self._refresh_tools_backup_size(d)
+
+    def _refresh_tools_backup_size(self, d: Optional[dict] = None):
+        if d is None:
+            d = getattr(self, "selected_drive", None)
+        if not d:
+            self._dt_backup_size_var.set("")
+            return
+        total = float(d.get("total_gb") or 0)
+        used = float(d.get("used_gb") or 0)
+        has_fs = bool(d.get("path")) and str(d.get("fs") or "").upper() not in ("", "RAW", "?")
+        fast = bool(getattr(self, "fast_backup_var", None) and self.fast_backup_var.get())
+        if fast and (has_fs or d.get("prepared") or d.get("has_ventoy")):
+            if used > 0 and total > 0:
+                self._dt_backup_size_var.set(
+                    f"Fast Backup (.zip): ~{used:.2f} GB of files & folders "
+                    f"(skips {max(0.0, total - used):.1f} GB empty space)."
+                )
+            elif total > 0:
+                self._dt_backup_size_var.set(
+                    f"Fast Backup (.zip): files & folders only (skips empty {total:.1f} GB volume space)."
+                )
+            else:
+                self._dt_backup_size_var.set("Fast Backup (.zip): files & folders only.")
+        else:
+            self._dt_backup_size_var.set(
+                f"Full raw image (.img): ~{total:.1f} GB — the whole drive size, "
+                "not just the data on it." if total else "")
 
     def _kick_system_scan(self, d: Optional[dict]):
         """Look at what the selected drive holds in the background, so the Create-tab
@@ -586,43 +616,78 @@ class ToolsTabMixin:
             )
             return
 
+        src_drive = self.selected_drive or {}
+        fast_req = bool(getattr(self, "fast_backup_var", None) and self.fast_backup_var.get())
+        src_has_ventoy = bool(src_drive.get("has_ventoy") or src_drive.get("has_yumi") or src_drive.get("prepared"))
+        src_fs_upper = str(src_drive.get("fs") or "").upper()
+        src_has_fs = bool(src_drive.get("path")) and src_fs_upper not in ("", "RAW", "?")
+        use_fast_default = fast_req and (src_has_ventoy or src_has_fs)
+        used_gb = float(src_drive.get("used_gb") or 0.0)
+
         _safe = re.sub(r"[^A-Za-z0-9._-]+", "_", str(label)).strip("_") or "drive"
-        dest = filedialog.asksaveasfilename(
-            title="Save a copy of this drive as",
-            defaultextension=".img",
-            initialfile=f"yumi-backup-{_safe}-{time.strftime('%Y-%m-%d')}.img",
-            filetypes=[("Disk image", "*.img"), ("All files", "*.*")],
-        )
+        if use_fast_default:
+            dest = filedialog.asksaveasfilename(
+                title="Save files & folders backup as",
+                defaultextension=".zip",
+                initialfile=f"yumi-backup-{_safe}-{time.strftime('%Y-%m-%d')}.zip",
+                filetypes=[("Fast file backup (*.zip)", "*.zip"), ("Full raw disk image (*.img)", "*.img"), ("All files", "*.*")],
+            )
+        else:
+            dest = filedialog.asksaveasfilename(
+                title="Save a copy of this drive as",
+                defaultextension=".img",
+                initialfile=f"yumi-backup-{_safe}-{time.strftime('%Y-%m-%d')}.img",
+                filetypes=[("Disk image (*.img)", "*.img"), ("Fast file backup (*.zip)", "*.zip"), ("All files", "*.*")],
+            )
         if not dest:
             return
 
-        if total_bytes > 0:
+        is_zip = dest.lower().endswith(".zip")
+        need_bytes = int(used_gb * (1024**3)) if is_zip else total_bytes
+        if need_bytes > 0:
             free = shutil.disk_usage(os.path.dirname(dest) or ".").free
-            if free < total_bytes:
+            if free < need_bytes:
                 if not messagebox.askyesno(
                     "Low disk space",
-                    f"The destination has {free / (1024**3):.1f} GB free, but "
-                    f"{label} is {total_bytes / (1024**3):.1f} GB. The backup "
+                    f"The destination has {free / (1024**3):.2f} GB free, but "
+                    f"{label} needs ~{need_bytes / (1024**3):.2f} GB. The backup "
                     f"will likely fail partway through.\n\nContinue anyway?",
                 ):
                     return
 
-        size_txt = f"{total_bytes / (1024**3):.1f} GB" if total_bytes else "unknown size"
         is_dry = bool(getattr(self, "tools_dry_run_var", None) and self.tools_dry_run_var.get())
-        dry_note = "\n\n[DRY RUN ACTIVE] Plan will be validated and logged without writing an image file." if is_dry else ""
+        dry_note = "\n\n[DRY RUN ACTIVE] Plan will be validated and logged without writing a backup file." if is_dry else ""
+        if is_zip:
+            used_txt = f"~{used_gb:.2f} GB" if used_gb > 0 else "actual files & folders only"
+            prompt_txt = (
+                f"Back up files & folders on {label} ({used_txt}) to:\n{dest}\n\n"
+                f"Skips empty disk space and saves directly as a verified .zip archive. Continue?{dry_note}"
+            )
+        else:
+            size_txt = f"{total_bytes / (1024**3):.1f} GB" if total_bytes else "unknown size"
+            prompt_txt = (
+                f"Back up {label} ({size_txt}) to:\n{dest}\n\n"
+                f"This reads the entire drive sector-by-sector and can take a while. Continue?{dry_note}"
+            )
         if not messagebox.askyesno(
-            "Back up drive" + (" (Dry Run)" if is_dry else ""),
-            f"Back up {label} ({size_txt}) to:\n{dest}\n\n"
-            f"This reads the entire drive and can take a while. Continue?{dry_note}",
+            ("Fast file backup" if is_zip else "Back up drive") + (" (Dry Run)" if is_dry else ""),
+            prompt_txt,
         ):
             return
 
         self._start_job(run_backup_drive, {
             "device": device, "imgPath": dest, "totalBytes": total_bytes,
+            "fastBackup": is_zip,
+            "srcPath": src_drive.get("path", ""),
+            "srcHasVentoy": src_has_ventoy,
+            "srcFs": src_drive.get("fs", "EXFAT"),
+            "srcLabel": src_drive.get("label", "USB"),
             "verify": self.verify_backup_var.get(),
             "dry_run": is_dry,
-        }, title=("Backing up drive (Dry Run)…" if is_dry else "Backing up drive…"),
-           cancelable=IS_WINDOWS,
+        }, title=("Backing up files (Dry Run)…" if is_dry and is_zip else
+                  "Backing up files…" if is_zip else
+                  "Backing up drive (Dry Run)…" if is_dry else "Backing up drive…"),
+           cancelable=IS_WINDOWS or is_zip,
            on_done=self._refresh_tools_audit_history)
 
     @staticmethod
@@ -1008,8 +1073,10 @@ class ToolsTabMixin:
             return
 
         src = filedialog.askopenfilename(
-            title="Choose an image to write to the drive",
-            filetypes=[("Disk images", "*.iso *.img *.xz *.gz *.zst"), ("ISO image", "*.iso"),
+            title="Choose an image or fast .zip backup to write/restore",
+            filetypes=[("Images & Backups", "*.iso *.img *.zip *.xz *.gz *.zst"),
+                       ("Fast file backup (*.zip)", "*.zip"),
+                       ("ISO image", "*.iso"),
                        ("Disk image", "*.img"),
                        ("Compressed image", "*.xz *.gz *.zst *.zstd"),
                        ("All files", "*.*")],
@@ -1021,7 +1088,15 @@ class ToolsTabMixin:
         except OSError as exc:
             messagebox.showerror("Write image", f"Couldn't read {src}:\n{exc}")
             return
-        compressed = src.lower().endswith(_FLASH_COMPRESSED_EXTS)
+        is_zip = src.lower().endswith(".zip")
+        if is_zip:
+            from yumi_engine.imaging import inspect_zip_backup
+            zinfo = inspect_zip_backup(src)
+            if zinfo is None:
+                messagebox.showerror("Restore backup", f"Could not read {os.path.basename(src)} as a .zip backup.")
+                return
+            img_bytes = int(zinfo.get("total_bytes") or img_bytes)
+        compressed = (not is_zip) and src.lower().endswith(_FLASH_COMPRESSED_EXTS)
         # A compressed file's size says nothing about the unpacked image; the real
         # size check happens while it is unpacked, before the drive is touched.
         if not compressed and not self._check_image_fits(img_bytes, drive_bytes, label):

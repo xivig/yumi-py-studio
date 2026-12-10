@@ -6,6 +6,7 @@ name, so yumi_gui.<name> still works.
 """
 import errno
 import struct
+import zipfile
 import zlib
 from .errlog import ignored
 from .job_state import (  # noqa: F401
@@ -1327,6 +1328,281 @@ def _verify_raw_copy(path: str, expected_hex: str, total_bytes: int,
 
 
 
+_BACKUP_MANIFEST_NAME = "__yumi_backup_manifest__.json"
+
+
+def _safe_zip_relpath(name: str) -> Optional[str]:
+    """Return normalized safe relative POSIX path from a ZIP entry, or None if unsafe."""
+    if not name or "\x00" in name:
+        return None
+    norm = name.replace("\\", "/").lstrip("/")
+    if not norm or norm.endswith("/") or ":" in norm:
+        return None
+    parts = [p for p in norm.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    return "/".join(parts)
+
+
+def inspect_zip_backup(zip_path: str) -> Optional[dict]:
+    """Read YUMI fast-backup manifest / size summary from a .zip file, or None if unreadable."""
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            manifest = None
+            total_bytes = 0
+            file_count = 0
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                if info.filename == _BACKUP_MANIFEST_NAME:
+                    try:
+                        manifest = json.loads(zf.read(info.filename).decode("utf-8"))
+                    except Exception:
+                        manifest = None
+                    continue
+                rel = _safe_zip_relpath(info.filename)
+                if rel is not None:
+                    total_bytes += int(info.file_size or 0)
+                    file_count += 1
+            if isinstance(manifest, dict) and manifest.get("format") == "yumi-file-backup-v1":
+                return {
+                    "format": "yumi-file-backup-v1",
+                    "label": str(manifest.get("label") or "USB"),
+                    "fs": str(manifest.get("fs") or "EXFAT").upper(),
+                    "has_ventoy": bool(manifest.get("has_ventoy")),
+                    "has_yumi": bool(manifest.get("has_yumi")),
+                    "file_count": int(manifest.get("file_count") or file_count),
+                    "total_bytes": int(manifest.get("total_bytes") or total_bytes),
+                    "files": manifest.get("files") if isinstance(manifest.get("files"), dict) else {},
+                }
+            return {
+                "format": "plain-zip",
+                "label": "USB",
+                "fs": "EXFAT",
+                "has_ventoy": False,
+                "has_yumi": False,
+                "file_count": file_count,
+                "total_bytes": total_bytes,
+                "files": {},
+            }
+    except Exception:
+        return None
+
+
+def _run_fast_file_backup(body: dict, q: queue.Queue, tracker: JobTracker,
+                          _finish_backup) -> Optional[bool]:
+    """Save only actual files & folders from *src_root* into a .zip archive with SHA-256 manifest.
+
+    Returns None if raw sector-by-sector backup should be used instead, or True once
+    the backup job has finished (success, cancelled, or error).
+    """
+    img_path = str(body.get("imgPath") or "")
+    wants_fast = bool(body.get("fastBackup")) or img_path.lower().endswith(".zip")
+    if not wants_fast:
+        return None
+
+    def log(msg, typ="log"):
+        q.put({"type": typ, "text": msg})
+
+    device = str(body.get("device") or "")
+    src_path = str(body.get("srcPath") or "").strip()
+    if not src_path:
+        if IS_WINDOWS and device.isdigit():
+            let = _win_disk_drive_letter(device)
+            if let:
+                src_path = f"{let}\\"
+        elif not IS_WINDOWS and device:
+            src_path = device
+
+    src_root = drive_root(src_path, readonly=True) if src_path else None
+    if src_root is None or not src_root.is_dir():
+        if img_path.lower().endswith(".zip"):
+            msg = "Fast file backup requires a mounted/readable filesystem; unformatted drives need a full .img backup."
+            log(msg, "error")
+            _finish_backup(1, msg)
+            return True
+        log("Fast Backup skipped (no mounted filesystem) - using full raw sector backup.", "warn")
+        return None
+
+    verify = bool(body.get("verify", True))
+    dry_run = bool(body.get("dry_run", False))
+    cancel_event = body.get("cancel_event")
+    used_bytes, rel_files = _collect_tree_files(src_root)
+
+    try:
+        free_dst = shutil.disk_usage(str(Path(img_path).resolve().parent)).free
+    except Exception:
+        free_dst = 0
+    if used_bytes and free_dst:
+        cap_ok, cap_msg = validate_device_capacity(
+            used_bytes, free_dst, operation="Fast File Backup"
+        )
+        if not cap_ok:
+            log(cap_msg, "error")
+            _finish_backup(1, cap_msg)
+            return True
+
+    if dry_run:
+        plan = [
+            f"Fast File Backup (.zip): {len(rel_files)} file(s), {used_bytes / 1024**3:.2f} GB used data (skips empty volume sectors)",
+            f"Source root: {src_root}",
+            f"Destination archive: {img_path}",
+            f"Manifest & independent archive SHA-256 verify: {verify}",
+        ]
+        q.put({"type": "dry_run", "operation": "backup_drive", "recoverable": True, "plan": plan})
+        for ln in plan:
+            log(f"[DRY RUN] {ln}")
+        log(recovery_guidance("backup_drive", "dry_run"))
+        _finish_backup(0, "Dry-run validated")
+        return True
+
+    log(f"Fast Backup: archiving {len(rel_files)} file(s) ({used_bytes / 1024**3:.2f} GB used) "
+        f"from {src_root} to {img_path} (skipping empty disk space) ...")
+
+    dst_file = Path(img_path)
+    dst_file.parent.mkdir(parents=True, exist_ok=True)
+    stage_path = dst_file.with_name(dst_file.name + ".part")
+    tracker.transition(JobPhase.PREPARING, "Preparing staged archive output")
+    tracker.register_temp(stage_path)
+
+    tracker.transition(JobPhase.EXECUTING, f"Archiving {len(rel_files)} files to {img_path}")
+    file_hashes: Dict[str, dict] = {}
+    copied = 0
+    last_pct = -1
+    last_emit_t = 0.0
+    start_t = time.time()
+    chunk_sz = 4 * 1024 * 1024
+
+    def _emit(prefix: str, done_b: int, tot_b: int, t0: float):
+        nonlocal last_pct, last_emit_t
+        now = time.time()
+        pct = int(done_b / tot_b * 100) if tot_b else 100
+        if (now - last_emit_t) >= 0.5 or pct != last_pct:
+            pct, label = _copy_progress_label(done_b, tot_b, now - t0, prefix)
+            last_pct, last_emit_t = pct, now
+            q.put({"type": "progress", "pct": pct, "label": label})
+
+    try:
+        with zipfile.ZipFile(stage_path, "w", compression=zipfile.ZIP_DEFLATED,
+                             compresslevel=1, allowZip64=True) as zf:
+            for rel, fsize in rel_files:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("cancelled")
+                sp = src_root / rel
+                arcname = rel.replace("\\", "/")
+                fh = hashlib.sha256()
+                try:
+                    st = sp.stat()
+                    zinfo = zipfile.ZipInfo.from_file(sp, arcname)
+                    zinfo.compress_type = zipfile.ZIP_DEFLATED
+                    zinfo.file_size = int(st.st_size)
+                except Exception:
+                    zinfo = zipfile.ZipInfo(arcname)
+                    zinfo.compress_type = zipfile.ZIP_DEFLATED
+                with open(sp, "rb") as rf, zf.open(zinfo, "w", force_zip64=True) as zw:
+                    while True:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise InterruptedError("cancelled")
+                        buf = rf.read(chunk_sz)
+                        if not buf:
+                            break
+                        zw.write(buf)
+                        fh.update(buf)
+                        copied += len(buf)
+                        _emit("Backing up files", copied, used_bytes, start_t)
+                file_hashes[arcname] = {"size": int(fsize), "sha256": fh.hexdigest()}
+
+            looks_ventoy = (
+                bool(body.get("srcHasVentoy"))
+                or (src_root / "ventoy").is_dir()
+                or (src_root / "YUMI").is_dir()
+            )
+            manifest = {
+                "format": "yumi-file-backup-v1",
+                "label": str(body.get("srcLabel") or "USB"),
+                "fs": str(body.get("srcFs") or "EXFAT").upper(),
+                "has_ventoy": looks_ventoy,
+                "has_yumi": bool((src_root / "YUMI").is_dir()),
+                "file_count": len(rel_files),
+                "total_bytes": int(used_bytes),
+                "files": file_hashes,
+            }
+            zf.writestr(_BACKUP_MANIFEST_NAME, json.dumps(manifest, indent=2))
+    except InterruptedError:
+        log("Fast backup cancelled - removing partial archive.", "warn")
+        tracker.cleanup_temps()
+        _finish_backup(2, "Cancelled during file backup")
+        return True
+    except Exception as exc:
+        log(f"Fast backup failed: {exc}", "error")
+        tracker.cleanup_temps()
+        _finish_backup(1, str(exc))
+        return True
+
+    os.replace(str(stage_path), str(dst_file))
+
+    # Hash final .zip for audit provenance
+    arch_hash = hashlib.sha256()
+    with open(dst_file, "rb") as af:
+        while True:
+            buf = af.read(chunk_sz)
+            if not buf:
+                break
+            arch_hash.update(buf)
+    tracker.source_sha256 = arch_hash.hexdigest()
+
+    if verify:
+        tracker.transition(JobPhase.VERIFYING, "Verifying archived files against source SHA-256 digests")
+        log(f"Verifying archive ({len(file_hashes)} files) ...")
+        v_done = 0
+        last_pct = -1
+        last_emit_t = 0.0
+        v_t0 = time.time()
+        try:
+            with zipfile.ZipFile(dst_file, "r") as zf:
+                for arcname, meta in file_hashes.items():
+                    if cancel_event is not None and cancel_event.is_set():
+                        log("Verification cancelled - the archive itself is complete, just unverified.", "warn")
+                        _finish_backup(2, "Verification cancelled")
+                        return True
+                    vh = hashlib.sha256()
+                    with zf.open(arcname, "r") as zr:
+                        while True:
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise InterruptedError("cancelled")
+                            buf = zr.read(chunk_sz)
+                            if not buf:
+                                break
+                            vh.update(buf)
+                            v_done += len(buf)
+                            _emit("Verifying archive", v_done, used_bytes, v_t0)
+                    if vh.hexdigest() != meta["sha256"]:
+                        msg = f"Archive verification FAILED for {arcname} (SHA-256 mismatch)."
+                        log(msg, "error")
+                        _finish_backup(1, msg)
+                        return True
+            tracker.verified_sha256 = tracker.source_sha256
+            log("Archive verification passed - every file in the backup matches the drive.", "success")
+        except InterruptedError:
+            log("Verification cancelled - the archive itself is complete, just unverified.", "warn")
+            _finish_backup(2, "Verification cancelled")
+            return True
+        except Exception as exc:
+            msg = f"Archive verification failed: {exc}"
+            log(msg, "error")
+            _finish_backup(1, msg)
+            return True
+
+    arch_sz = dst_file.stat().st_size if dst_file.exists() else 0
+    log(
+        f"Fast Backup complete: {len(rel_files)} files ({used_bytes / 1024**3:.2f} GB) saved to "
+        f"{img_path} ({arch_sz / (1024**2):.1f} MB archive).",
+        "success",
+    )
+    _finish_backup(0, "Fast file backup completed")
+    return True
+
+
 def run_backup_drive(body: dict, q: queue.Queue):
     device       = body.get("device", "")
     img_path     = body.get("imgPath", "")
@@ -1363,6 +1639,9 @@ def run_backup_drive(body: dict, q: queue.Queue):
     if not device or not img_path:
         log("Missing source drive or destination file.", "error")
         return _finish_backup(1, "Missing source drive or destination file")
+
+    if _run_fast_file_backup(body, q, tracker, _finish_backup):
+        return
 
     try:
         free_dst = shutil.disk_usage(str(Path(img_path).resolve().parent)).free
@@ -1875,12 +2154,302 @@ def _flash_unpack(src: str, tmp_dir: str, limit_bytes: int, q: queue.Queue,
     return 0, out, done
 
 
+def _run_restore_zip_backup(body: dict, q: queue.Queue):
+    """Restore a file-only .zip backup onto a target drive without touching empty sectors."""
+    device       = body.get("device", "")
+    zip_path     = str(body.get("imgPath") or "")
+    drive_bytes  = int(body.get("driveBytes", 0) or 0)
+    verify       = bool(body.get("verify", True))
+    dry_run      = bool(body.get("dry_run", False))
+    cancel_event = body.get("cancel_event")
+    expected_serial = body.get("expectedSerial", "")
+
+    def log(msg, typ="log"):
+        q.put({"type": typ, "text": msg})
+
+    tracker = JobTracker(
+        "flash_image",
+        q,
+        target=f"{zip_path} -> {device}",
+        dry_run=dry_run,
+        cancel_event=cancel_event,
+    )
+
+    def _finish_zip(rc_val: int, err_msg: str = ""):
+        if rc_val == 0:
+            tracker.transition(JobPhase.COMPLETED, err_msg or "File restore completed")
+        elif rc_val == 2:
+            tracker.transition(JobPhase.CANCELLED, err_msg or "File restore cancelled")
+        else:
+            log(recovery_guidance("flash_image", "failed", details=err_msg,
+                                  irreversible_reached=tracker.irreversible_reached), "warn")
+            tracker.transition(JobPhase.FAILED, err_msg or f"Restore failed (rc={rc_val})")
+        q.put({"type": "done", "rc": rc_val})
+
+    tracker.transition(JobPhase.VALIDATING, "Inspecting backup archive and target drive")
+    if cancel_event is not None and cancel_event.is_set():
+        return _finish_zip(2, "Cancelled before start")
+    if not device or not zip_path or not Path(zip_path).is_file():
+        log("Missing target drive or backup archive.", "error")
+        return _finish_zip(1, "Missing target drive or archive")
+
+    summary = inspect_zip_backup(zip_path)
+    if summary is None:
+        log(f"Could not read backup archive: {zip_path}", "error")
+        return _finish_zip(1, "Invalid backup archive")
+
+    fp = _guard_job_target(
+        body, q,
+        disk_num=device if (IS_WINDOWS and str(device).isdigit()) else None,
+        device="" if IS_WINDOWS else device,
+        erase=True,
+    )
+    if fp is None:
+        return _finish_zip(1, "Target drive identity or protection check failed")
+
+    need_bytes = int(summary["total_bytes"] or 0)
+    reserve = 96 * 1024 * 1024 if summary["has_ventoy"] else 32 * 1024 * 1024
+    if drive_bytes and need_bytes > max(0, drive_bytes - reserve):
+        msg = (f"Backup files need {need_bytes / 1024**3:.2f} GB, which exceeds "
+               f"target usable capacity ({drive_bytes / 1024**3:.2f} GB).")
+        log(msg, "error")
+        return _finish_zip(1, msg)
+
+    prep_fs = str(summary.get("fs") or "EXFAT").upper()
+    if prep_fs in ("FAT", "FAT12", "FAT16", "VFAT", "FAT32"):
+        prep_fs = "FAT32"
+    elif prep_fs not in ("EXFAT", "NTFS", "FAT32", "EXT4"):
+        prep_fs = "EXFAT"
+    if IS_WINDOWS and prep_fs == "EXT4":
+        prep_fs = "EXFAT"
+    if IS_WINDOWS and prep_fs == "FAT32" and drive_bytes > 32 * 1024**3:
+        prep_fs = "EXFAT"
+    prep_label = _safe_volume_label(summary.get("label") or "USB", prep_fs)
+
+    if dry_run:
+        mode_desc = "YUMI/Ventoy install" if summary["has_ventoy"] else f"Quick-format ({prep_fs})"
+        plan = [
+            f"Fast File Restore (.zip): {mode_desc} + {summary['file_count']} files ({need_bytes / 1024**3:.2f} GB)",
+            f"Target: {_describe_target(fp)}",
+            f"Per-file SHA-256 verification: {verify}",
+        ]
+        q.put({"type": "dry_run", "operation": "flash_image", "recoverable": False, "plan": plan})
+        for ln in plan:
+            log(f"[DRY RUN] {ln}")
+        log(recovery_guidance("flash_image", "dry_run"))
+        return _finish_zip(0, "Dry-run validated")
+
+    if IS_WINDOWS and not is_elevated():
+        msg = "Administrator privileges are required to format and restore to a drive."
+        log(msg, "error")
+        return _finish_zip(1, msg)
+    if not IS_WINDOWS and os.geteuid() != 0:
+        msg = "Root privileges are required to partition and format the target drive."
+        log(msg, "error")
+        return _finish_zip(1, msg)
+
+    tracker.transition(JobPhase.PREPARING, "Reconfirming target before preparing filesystem")
+    if IS_WINDOWS and str(device).isdigit() and expected_serial:
+        id_pre = _windows_disk_identity_by_index(int(device))
+        if id_pre is None or (id_pre.get("serial") and id_pre["serial"] != expected_serial):
+            msg = f"Disk {device} identity/serial mismatch before prepare. Aborting safely."
+            log(msg, "error")
+            return _finish_zip(1, msg)
+
+    tracker.mark_irreversible()
+    dst_root: Optional[Path] = None
+    if summary["has_ventoy"]:
+        log(f"Fast Restore: installing YUMI/Ventoy bootloader on {device} ...")
+        from .jobs import run_prepare
+        prep_body = {
+            "mode": "install", "label": prep_label,
+            "fs": prep_fs if prep_fs != "EXT4" else "EXFAT",
+            "fingerprint": body.get("fingerprint"), "cancel_event": cancel_event,
+        }
+        if IS_WINDOWS and str(device).isdigit():
+            prep_body["phys_drive"] = int(device)
+        else:
+            prep_body["device"] = device
+        prep_q: queue.Queue = queue.Queue()
+        prep_res = {"rc": 1, "device": None}
+        t = threading.Thread(target=lambda: run_prepare(prep_body, prep_q), daemon=True)
+        t.start()
+        while True:
+            msg = prep_q.get()
+            if msg.get("type") == "done":
+                prep_res["rc"] = int(msg.get("rc", 1))
+                prep_res["device"] = msg.get("device")
+                break
+            q.put(msg)
+        t.join(timeout=2.0)
+        if prep_res["rc"] != 0:
+            return _finish_zip(prep_res["rc"], "Ventoy bootloader prepare failed")
+        cand = str(prep_res.get("device") or "")
+        if IS_WINDOWS and cand and len(cand.rstrip(":\\")) == 1:
+            cand = f"{cand.rstrip(':\\')}:\\"
+        for _ in range(10):
+            probe = cand or ((_win_disk_drive_letter(device) + "\\") if IS_WINDOWS else str(device))
+            if probe:
+                dst_root = drive_root(probe)
+                if dst_root is not None and dst_root.is_dir():
+                    break
+            time.sleep(0.5)
+    elif IS_WINDOWS and str(device).isdigit():
+        log(f"Fast Restore: quick-formatting Disk {device} ({prep_fs}) ...")
+        dst_letters = [l for l in (body.get("letters") or []) if l]
+        _diskpart_clear_readonly(device, q)
+        for letter in dst_letters:
+            lh = _win32_lock_and_dismount_letter(letter, q, quiet_missing=True)
+            if lh is not None:
+                lh.close()
+        if _run_diskpart_lines([f"sel disk {device}", "clean", "convert mbr", "create partition primary", "active", "exit"], q) != 0:
+            return _finish_zip(1, f"Could not partition Disk {device}.")
+        _wait_for_disk_volume(device)
+        dst_ch = re.sub(r"[^A-Za-z]", "", str(dst_letters[0]))[:1].upper() if dst_letters else ""
+        dp_fs = "fat32" if prep_fs == "FAT32" else prep_fs.lower()
+        fmt_lines = [
+            f"sel disk {device}", "sel partition 1",
+            f'format fs={dp_fs} quick label="{prep_label}"',
+            f"assign letter={dst_ch}" if dst_ch else "assign",
+            "exit",
+        ]
+        if _run_diskpart_lines(fmt_lines, q) != 0:
+            if not _win_ps_format_partition(device, 1, prep_fs, prep_label, q):
+                return _finish_zip(1, f"Could not quick-format Disk {device}.")
+            dst_ch = ""
+        for _ in range(10):
+            cand = f"{dst_ch}:" if dst_ch else _win_disk_drive_letter(device)
+            if cand:
+                dst_root = drive_root(f"{cand}\\")
+                if dst_root is not None and dst_root.is_dir():
+                    break
+            time.sleep(0.5)
+    else:
+        log(f"Fast Restore: quick-formatting {device} ({prep_fs}) ...")
+        qdst = json.dumps(str(device))
+        qlabel = json.dumps(prep_label)
+        mkfs_map = {
+            "FAT32": ("fat32", f"mkfs.vfat -F 32 -n {qlabel}"),
+            "EXFAT": ("ntfs", f"mkfs.exfat -n {qlabel}"),
+            "NTFS": ("ntfs", f"mkfs.ntfs -Q -L {qlabel}"),
+            "EXT4": ("ext4", f"mkfs.ext4 -F -L {qlabel}"),
+        }
+        ptype, mcmd = mkfs_map.get(prep_fs, mkfs_map["EXFAT"])
+        script = (
+            f"set -euo pipefail\n"
+            f"for P in {qdst}?*; do [ -b \"$P\" ] && umount \"$P\" 2>/dev/null || true; done\n"
+            f"parted -s {qdst} mklabel msdos mkpart primary {ptype} 1MiB 100% set 1 boot on\n"
+            f"udevadm settle 2>/dev/null || sleep 1\n"
+            f"PART={qdst}1; [ -b \"$PART\" ] || PART={qdst}p1\n"
+            f"{mcmd} \"$PART\"\n"
+        )
+        if sudo_script(script, q) != 0:
+            return _finish_zip(1, f"Could not format {device}.")
+        for _ in range(10):
+            dst_root = drive_root(str(device))
+            if dst_root is not None and dst_root.is_dir():
+                break
+            time.sleep(0.5)
+
+    if dst_root is None:
+        return _finish_zip(1, "Formatted drive cleanly, but the volume did not mount yet.")
+
+    tracker.transition(JobPhase.EXECUTING, f"Restoring {summary['file_count']} files to {dst_root}")
+    chunk_sz = 4 * 1024 * 1024
+    copied = 0
+    last_pct = -1
+    last_emit_t = 0.0
+    start_t = time.time()
+    written_digests: Dict[str, str] = {}
+    manifest_files = summary.get("files") or {}
+
+    def _emit(prefix: str, done_b: int, tot_b: int, t0: float):
+        nonlocal last_pct, last_emit_t
+        now = time.time()
+        pct = int(done_b / tot_b * 100) if tot_b else 100
+        if (now - last_emit_t) >= 0.5 or pct != last_pct:
+            pct, label = _copy_progress_label(done_b, tot_b, now - t0, prefix)
+            last_pct, last_emit_t = pct, now
+            q.put({"type": "progress", "pct": pct, "label": label})
+
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir() or info.filename == _BACKUP_MANIFEST_NAME:
+                    continue
+                if cancel_event is not None and cancel_event.is_set():
+                    return _finish_zip(2, "Restore cancelled by user")
+                rel = _safe_zip_relpath(info.filename)
+                if rel is None:
+                    log(f"Skipped unsafe path in archive: {info.filename}", "warn")
+                    continue
+                dp = dst_root / rel
+                dp.parent.mkdir(parents=True, exist_ok=True)
+                fh = hashlib.sha256()
+                with zf.open(info, "r") as zr, open(dp, "wb") as wf:
+                    while True:
+                        if cancel_event is not None and cancel_event.is_set():
+                            return _finish_zip(2, "Restore cancelled by user")
+                        buf = zr.read(chunk_sz)
+                        if not buf:
+                            break
+                        wf.write(buf)
+                        fh.update(buf)
+                        copied += len(buf)
+                        _emit("Restoring files", copied, need_bytes, start_t)
+                    wf.flush()
+                got_hex = fh.hexdigest()
+                exp_hex = (manifest_files.get(rel) or {}).get("sha256")
+                if exp_hex and got_hex != exp_hex:
+                    msg = f"Archive data mismatch while extracting {rel}."
+                    log(msg, "error")
+                    return _finish_zip(1, msg)
+                written_digests[rel] = got_hex
+    except Exception as exc:
+        log(f"File restore failed: {exc}", "error")
+        return _finish_zip(1, str(exc))
+
+    if verify and written_digests:
+        tracker.transition(JobPhase.VERIFYING, "Verifying restored files on target drive")
+        log(f"Verifying {len(written_digests)} restored file(s) ...")
+        v_done = 0
+        last_pct = -1
+        last_emit_t = 0.0
+        v_t0 = time.time()
+        for rel, exp_hex in written_digests.items():
+            if cancel_event is not None and cancel_event.is_set():
+                return _finish_zip(2, "Verification cancelled")
+            vh = hashlib.sha256()
+            try:
+                with open(dst_root / rel, "rb") as rf:
+                    while True:
+                        if cancel_event is not None and cancel_event.is_set():
+                            return _finish_zip(2, "Verification cancelled")
+                        buf = rf.read(chunk_sz)
+                        if not buf:
+                            break
+                        vh.update(buf)
+                        v_done += len(buf)
+                        _emit("Verifying files", v_done, need_bytes, v_t0)
+            except Exception as exc:
+                return _finish_zip(1, f"Verification read failed for {rel}: {exc}")
+            if vh.hexdigest() != exp_hex:
+                return _finish_zip(1, f"Verification FAILED for {rel} (SHA-256 mismatch).")
+        log("File verification passed - all restored files match backup.", "success")
+
+    log(f"Fast Restore complete ({len(written_digests)} files restored cleanly).", "success")
+    _finish_zip(0, "Fast file restore completed")
+
+
 def run_flash_image(body: dict, q: queue.Queue):
-    """Flash an .iso/.img (or .xz/.gz/.zst-compressed one) onto a whole physical drive.
+    """Flash an .iso/.img (or .xz/.gz/.zst-compressed one) onto a whole physical drive,
+    or restore a fast file backup (.zip).
     A compressed image is first unpacked to a temporary file, then flashed and
     verified like any other image; the drive is not touched until the unpack
     has fully succeeded."""
     src = str(body.get("imgPath", "") or "")
+    if src.lower().endswith(".zip"):
+        return _run_restore_zip_backup(body, q)
     if not src.lower().endswith(_FLASH_COMPRESSED_EXTS):
         return _run_flash_image_inner(body, q)
     if not Path(src).is_file():
@@ -3530,6 +4099,7 @@ __all__ = [_n for _n in (
     '_copy_progress_label',
     '_raw_block_copy',
     '_verify_raw_copy',
+    'inspect_zip_backup',
     'run_backup_drive',
     '_FLASH_BLOCK',
     '_FLASH_ALIGN',

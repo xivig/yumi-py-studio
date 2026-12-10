@@ -551,6 +551,74 @@ class TestPartitioningAndFormattingPlans(unittest.TestCase):
         self.assertEqual(len(cbuf_mbr), 24)
         self.assertEqual(len(lbuf_mbr), 48 + 2 * 144)
 
+    def test_fast_file_backup_zip_and_restore_skip_empty_volume(self):
+        """File-only .zip backup archives actual files+manifest without reading raw sectors, and restores cleanly."""
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = Path(td) / "src_usb"
+            dst_dir = Path(td) / "dst_usb"
+            svi_dir = src_dir / "System Volume Information"
+            (src_dir / "Docs").mkdir(parents=True)
+            svi_dir.mkdir(parents=True)
+            dst_dir.mkdir(parents=True)
+            payload = b"BACKUP_FILE_CONTENT_" * 512
+            (src_dir / "Docs" / "notes.txt").write_bytes(payload)
+            (svi_dir / "skip.bin").write_bytes(b"NOPE" * 100)
+            zip_out = Path(td) / "bandhu-backup.zip"
+
+            q_bk = queue.Queue()
+            with mock.patch("yumi_engine.imaging._raw_block_copy") as mock_raw, \
+                 mock.patch("yumi_engine.imaging.drive_root", return_value=src_dir):
+                imaging.run_backup_drive({
+                    "device": "7",
+                    "imgPath": str(zip_out),
+                    "totalBytes": 58 * 1024**3,
+                    "fastBackup": True,
+                    "srcPath": str(src_dir),
+                    "srcFs": "NTFS",
+                    "srcLabel": "BANDHU",
+                    "srcHasVentoy": False,
+                    "verify": True,
+                }, q_bk)
+
+            mock_raw.assert_not_called()
+            self.assertTrue(zip_out.is_file())
+            summary = imaging.inspect_zip_backup(str(zip_out))
+            self.assertIsNotNone(summary)
+            self.assertEqual(summary["format"], "yumi-file-backup-v1")
+            self.assertEqual(summary["file_count"], 1)
+            self.assertIn("Docs/notes.txt", summary["files"])
+
+            q_rs = queue.Queue()
+            with mock.patch("yumi_engine.imaging.IS_WINDOWS", True), \
+                 mock.patch("yumi_engine.imaging.is_elevated", return_value=True), \
+                 mock.patch("yumi_engine.imaging._guard_job_target", return_value={"size_bytes": 58 * 1024**3}), \
+                 mock.patch("yumi_engine.imaging._windows_disk_identity_by_index", return_value={"serial": "SER6"}), \
+                 mock.patch("yumi_engine.imaging._diskpart_clear_readonly", return_value=0), \
+                 mock.patch("yumi_engine.imaging._run_diskpart_lines", return_value=0), \
+                 mock.patch("yumi_engine.imaging._wait_for_disk_volume", return_value=True), \
+                 mock.patch("yumi_engine.imaging._win_disk_drive_letter", return_value="Z:"), \
+                 mock.patch("yumi_engine.imaging.drive_root", return_value=dst_dir):
+                imaging.run_flash_image({
+                    "device": "6",
+                    "imgPath": str(zip_out),
+                    "driveBytes": 58 * 1024**3,
+                    "verify": True,
+                    "expectedSerial": "SER6",
+                }, q_rs)
+
+            self.assertEqual((dst_dir / "Docs" / "notes.txt").read_bytes(), payload)
+            self.assertFalse((dst_dir / "__yumi_backup_manifest__.json").exists())
+            msgs = []
+            while not q_rs.empty():
+                msgs.append(q_rs.get_nowait())
+            done = [m for m in msgs if m.get("type") == "done"]
+            self.assertTrue(done and done[-1].get("rc") == 0)
+
+            # ZipSlip path check
+            self.assertIsNone(imaging._safe_zip_relpath("../evil.txt"))
+            self.assertIsNone(imaging._safe_zip_relpath("C:\\evil.txt"))
+            self.assertEqual(imaging._safe_zip_relpath("/Docs\\ok.txt"), "Docs/ok.txt")
+
 
 if __name__ == "__main__":
     unittest.main()
