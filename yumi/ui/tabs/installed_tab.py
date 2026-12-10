@@ -478,18 +478,43 @@ class InstalledTabMixin:
         """Runs on_ready() once qemu-system-x86_64 is confirmed available
         for drive_path - either right away, or after successfully walking
         the user through the Windows download-and-install flow. Shared by
-        Test Boot and Install to VM, which both need this exact check."""
+        Test Boot, Install to VM, and LAN Share."""
         if _find_qemu_binary(drive_path):
             on_ready()
             return
         if IS_WINDOWS:
-            if messagebox.askyesno(
+            if not messagebox.askyesno(
                 "QEMU not found",
                 "No qemu-system-x86_64 was found on your PATH or on the "
                 "selected drive.\n\n"
                 f"Download QEMU (~150 MB) and install it to "
                 f"{drive_path}\\PortableEMU\\qemu-windows now?",
             ):
+                return
+
+            def _resolve_sha():
+                import fetch_qemu
+                env_allow = os.environ.get("YUMI_ALLOW_UNVERIFIED_QEMU") == "1"
+                sha = fetch_qemu.resolve_expected_sha256(PORTABLEEMU_ZIP_URL)
+                return sha, env_allow
+
+            def _launch_download(res):
+                expected_sha, env_allow = res
+                allow_unverified = bool(env_allow)
+                if not expected_sha and not allow_unverified:
+                    if not messagebox.askyesno(
+                        "No published SHA-256 checksum for PortableEMU",
+                        "yumiusb.com does not publish a SHA-256 checksum for "
+                        "PortableEMU-qemu-windows.zip.\n\n"
+                        "If you continue, YUMI Py will still enforce strict ZIP validation "
+                        "(blocking path traversal, scripts, and unexpected executables), "
+                        "download size limits, Authenticode checks, and atomic installation.\n\n"
+                        "Download PortableEMU without a SHA-256 checksum?",
+                        icon="warning",
+                    ):
+                        return
+                    allow_unverified = True
+
                 def _on_portableemu_done():
                     # Re-check rather than trust rc: the job already logged
                     # the specific failure reason if any, this just decides
@@ -500,8 +525,15 @@ class InstalledTabMixin:
                 self._start_job(run_download_portableemu, {
                     "drive_path": str(drive_path),
                     "volumeId":   self._vol_id_for_path(drive_path),
+                    "expected_sha256": expected_sha,
+                    "allow_unverified": allow_unverified,
                 }, title="Downloading PortableEMU (QEMU)…",
                    on_done=_on_portableemu_done, cancelable=True)
+
+            if hasattr(self, "_run_bg_action"):
+                self._run_bg_action("Checking PortableEMU checksum availability…", _resolve_sha, _launch_download)
+            else:
+                _launch_download(_resolve_sha())
             return
         messagebox.showwarning(
             "QEMU not found",

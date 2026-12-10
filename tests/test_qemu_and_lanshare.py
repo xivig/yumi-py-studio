@@ -67,6 +67,54 @@ class TestQemuBootHelpers(unittest.TestCase):
         self.assertTrue(testboot._is_accel_init_error(["Could not access KVM kernel module"]))
         self.assertFalse(testboot._is_accel_init_error(["cdrom boot ok"]))
 
+    def test_ensure_qemu_then_prompts_when_sha256_missing_and_uses_verified_when_present(self):
+        from yumi.ui.tabs.installed_tab import InstalledTabMixin
+
+        class _Harness(InstalledTabMixin):
+            def __init__(self):
+                self.started = []
+
+            def _vol_id_for_path(self, _p):
+                return {"vol": "1"}
+
+            def _run_bg_action(self, _msg, work_fn, on_ready, on_error=None):
+                on_ready(work_fn())
+
+            def _start_job(self, target, body, **kw):
+                self.started.append((target, body))
+
+        # 1) Upstream SHA-256 missing + user declines unverified override -> no job launched
+        h1 = _Harness()
+        with mock.patch("yumi.ui.tabs.installed_tab._find_qemu_binary", return_value=None), \
+             mock.patch("yumi.ui.tabs.installed_tab.IS_WINDOWS", True), \
+             mock.patch("yumi.ui.tabs.installed_tab.messagebox.askyesno", side_effect=[True, False]), \
+             mock.patch("fetch_qemu.resolve_expected_sha256", return_value=None):
+            h1._ensure_qemu_then(self.root, lambda: None)
+        self.assertEqual(h1.started, [])
+
+        # 2) Upstream SHA-256 missing + user explicitly confirms unverified -> allow_unverified=True
+        h2 = _Harness()
+        with mock.patch("yumi.ui.tabs.installed_tab._find_qemu_binary", return_value=None), \
+             mock.patch("yumi.ui.tabs.installed_tab.IS_WINDOWS", True), \
+             mock.patch("yumi.ui.tabs.installed_tab.messagebox.askyesno", side_effect=[True, True]), \
+             mock.patch("fetch_qemu.resolve_expected_sha256", return_value=None):
+            h2._ensure_qemu_then(self.root, lambda: None)
+        self.assertEqual(len(h2.started), 1)
+        self.assertIsNone(h2.started[0][1]["expected_sha256"])
+        self.assertTrue(h2.started[0][1]["allow_unverified"])
+
+        # 3) Trusted SHA-256 configured -> passes expected_sha256 and allow_unverified=False
+        h3 = _Harness()
+        sha = "a" * 64
+        with mock.patch("yumi.ui.tabs.installed_tab._find_qemu_binary", return_value=None), \
+             mock.patch("yumi.ui.tabs.installed_tab.IS_WINDOWS", True), \
+             mock.patch("yumi.ui.tabs.installed_tab.messagebox.askyesno", side_effect=[True]) as m_ask, \
+             mock.patch("fetch_qemu.resolve_expected_sha256", return_value=sha):
+            h3._ensure_qemu_then(self.root, lambda: None)
+        self.assertEqual(m_ask.call_count, 1)
+        self.assertEqual(h3.started[0][1]["expected_sha256"], sha)
+        self.assertFalse(h3.started[0][1]["allow_unverified"])
+
 
 class TestLanShareSecurity(unittest.TestCase):
     def setUp(self):

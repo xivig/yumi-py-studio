@@ -260,6 +260,9 @@ _ERROR_HINTS: List[Tuple["re.Pattern", str]] = [(re.compile(p, re.I), h) for p, 
     (r"no space left|disk full|errno 28|there is not enough space",
      "The drive (or the temporary folder) is full — or, on a FAT32 drive, a single file exceeded "
      "FAT32's 4 GB limit (reformat/prepare the drive as exFAT or NTFS for >4 GB ISOs)."),
+    (r"no trusted sha-?256 checksum is configured|no trusted checksum",
+     "No upstream SHA-256 file was published for this package. Approve the prompt in the UI to continue "
+     "with archive/signature validation, or set YUMI_PORTABLEEMU_SHA256 / install QEMU manually."),
     (r"verification failed|does not match|checksum|sha-?256|hash mismatch",
      "What was written or downloaded doesn't match the original. Try another USB port or stick, and "
      "download the file again if it came from the internet."),
