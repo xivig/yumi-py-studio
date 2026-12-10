@@ -2248,9 +2248,107 @@ def _mbr_trimmed_clone_bytes(src_path: str, cap_bytes: int, src_device: str,
     return cap_bytes
 
 
+def _run_diskpart_lines(lines: List[str], q: queue.Queue, timeout: int = 30) -> int:
+    """Execute a list of diskpart script lines with retry on transient readiness errors."""
+    fd_, tmp_path_ = tempfile.mkstemp(suffix=".txt", prefix="yumidiskpart-")
+    try:
+        with os.fdopen(fd_, "w", newline="") as f_:
+            f_.write("\r\n".join(lines) + "\r\n")
+        rc_ = 1
+        for attempt in range(1, 4):
+            proc = _popen(
+                ["diskpart", "/S", tmp_path_],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, bufsize=1,
+            )
+            for line in proc.stdout:
+                stripped = line.rstrip()
+                if stripped:
+                    q.put({"type": "log", "text": stripped})
+            proc.wait(timeout=timeout)
+            rc_ = proc.returncode
+            if rc_ == 0:
+                return 0
+            hint, retryable = _diskpart_rc_hint(rc_)
+            if retryable and attempt < 3:
+                q.put({"type": "warn", "text": f"{hint} (attempt {attempt}/3)"})
+                time.sleep(2.5)
+                continue
+            q.put({"type": "error", "text": hint})
+            return rc_
+        return rc_
+    finally:
+        try:
+            os.unlink(tmp_path_)
+        except OSError:
+            ignored()
+
+
+def _win_disk_drive_letter(disk_num) -> str:
+    """Return assigned Windows drive letter (e.g. 'F:') for Disk *disk_num*, or ''."""
+    try:
+        out = _check_output(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+             f"(Get-Partition -DiskNumber {int(disk_num)} -ErrorAction SilentlyContinue | "
+             f"Where-Object {{ $_.DriveLetter }} | Select-Object -First 1 -ExpandProperty DriveLetter)"],
+            text=True, errors="replace", timeout=8,
+        ).strip().upper()
+        ch = re.sub(r"[^A-Z]", "", out)[:1]
+        return f"{ch}:" if ch else ""
+    except Exception:
+        return ""
+
+
+def _safe_volume_label(label: str, fs: str) -> str:
+    """Return a diskpart/mkfs-safe volume label bounded by filesystem limits."""
+    cleaned = re.sub(r'[^A-Za-z0-9 _.-]+', "", str(label or "USB")).strip() or "USB"
+    return cleaned[:11] if fs.upper() == "FAT32" else cleaned[:32]
+
+
+def _copy_mbr_bootcode_if_bios(src_disk: str, dst_disk: str, src_root: Path,
+                                dst_letter: str, q: queue.Queue) -> None:
+    """Copy MBR bootstrap bytes (0..440) when source is MBR BIOS-bootable, preserving dst partition table."""
+    if not IS_WINDOWS or not (str(src_disk).isdigit() and str(dst_disk).isdigit()):
+        return
+    bios_markers = ("bootmgr", "ntldr", "grldr", "ldlinux.sys")
+    has_bios = (
+        any((src_root / m).exists() for m in bios_markers)
+        or any((src_root / d).is_dir() for d in ("boot", "isolinux", "syslinux"))
+    )
+    if not has_bios:
+        return
+    try:
+        with _Win32RawHandle(f"\\\\.\\PhysicalDrive{src_disk}", writable=False) as hs:
+            src_head = hs.read(1024)
+        if len(src_head) < 1024 or src_head[512:520] == b"EFI PART" or src_head[510:512] != b"\x55\xAA":
+            return
+        lock_h = _win32_lock_and_dismount_letter(dst_letter, q, quiet_missing=True) if dst_letter else None
+        try:
+            with _Win32RawHandle(f"\\\\.\\PhysicalDrive{dst_disk}", writable=True) as hd:
+                dst_mbr = hd.read(512)
+                if len(dst_mbr) == 512 and dst_mbr[510:512] == b"\x55\xAA":
+                    patched = src_head[:440] + dst_mbr[440:512]
+                    hd.seek(0)
+                    hd.write(patched)
+                    hd.flush()
+                    q.put({"type": "log", "text": "Copied MBR bootstrap code for BIOS boot compatibility."})
+        finally:
+            if lock_h is not None:
+                lock_h.close()
+    except Exception:
+        ignored()
+
+
 def _try_fast_ventoy_clone(body: dict, q: queue.Queue, tracker: JobTracker,
                            _finish_clone) -> Optional[bool]:
-    """Run fast file-level clone for Ventoy/YUMI prepared drives when eligible.
+    """Run fast file-level clone (without copying empty disk sectors) when eligible.
+
+    Handles both:
+      1. YUMI / Ventoy prepared drives (installs fresh bootloader + VTOYEFI via
+         run_prepare, then copies only actual used files).
+      2. Single-partition formatted drives (FAT32 / exFAT / NTFS / ext4 — quick-formats
+         destination partition cleanly, preserves MBR bootcode if applicable, and copies
+         only actual used files).
 
     Returns None when fallback to sector-by-sector raw clone is appropriate, or
     True once the clone job has finished (success, cancel, or pre/post failure).
@@ -2266,9 +2364,8 @@ def _try_fast_ventoy_clone(body: dict, q: queue.Queue, tracker: JobTracker,
     if src_root is None or not src_root.is_dir():
         return None
     looks_ventoy = bool(body.get("srcHasVentoy")) or (src_root / "ventoy").is_dir() or (src_root / "YUMI").is_dir()
-    if not looks_ventoy:
-        return None
 
+    src_device = str(body.get("srcDevice") or "")
     dst_device = body.get("dstDevice", "")
     dst_bytes = int(body.get("dstBytes", 0) or 0)
     verify = bool(body.get("verify", True))
@@ -2278,8 +2375,31 @@ def _try_fast_ventoy_clone(body: dict, q: queue.Queue, tracker: JobTracker,
     def log(msg, typ="log"):
         q.put({"type": typ, "text": msg})
 
+    # For non-Ventoy drives, only switch to file-only clone when the disk has <= 1 data partition
+    # (multi-partition non-Ventoy disks such as Linux/Android raw images fall back to raw clone).
+    if not looks_ventoy:
+        try:
+            parts = (_windows_partition_layout(int(src_device))
+                     if (IS_WINDOWS and src_device.isdigit())
+                     else (_linux_partition_layout(src_device) if src_device else None))
+        except Exception:
+            parts = None
+        if parts is not None and len(parts) > 1:
+            log("Source has multiple non-Ventoy partitions - using trimmed sector-by-sector clone.")
+            return None
+
+    prep_fs = str(body.get("srcFs") or "EXFAT").strip().upper()
+    if prep_fs in ("FAT", "VFAT", "FAT32"):
+        prep_fs = "FAT32"
+    elif prep_fs not in ("EXFAT", "NTFS", "FAT32", "EXT4"):
+        prep_fs = "EXFAT"
+    if IS_WINDOWS and prep_fs == "EXT4":
+        return None
+    prep_label = _safe_volume_label(str(body.get("srcLabel") or ("YUMI" if looks_ventoy else "USB")), prep_fs)
+
     used_bytes, rel_files = _collect_tree_files(src_root)
-    if dst_bytes and used_bytes > max(0, dst_bytes - 96 * 1024 * 1024):
+    reserve_overhead = 96 * 1024 * 1024 if looks_ventoy else 32 * 1024 * 1024
+    if dst_bytes and used_bytes > max(0, dst_bytes - reserve_overhead):
         msg = (f"Source files need {used_bytes / 1024**3:.1f} GB, which exceeds "
                f"destination usable capacity ({dst_bytes / 1024**3:.1f} GB).")
         log(msg, "error")
@@ -2287,8 +2407,9 @@ def _try_fast_ventoy_clone(body: dict, q: queue.Queue, tracker: JobTracker,
         return True
 
     if dry_run:
+        kind = "YUMI/Ventoy bootloader install" if looks_ventoy else f"Quick-format ({prep_fs})"
         plan = [
-            f"Fast Clone mode: YUMI/Ventoy bootloader install + {len(rel_files)} files ({used_bytes / 1024**3:.2f} GB)",
+            f"Fast Clone mode: {kind} + {len(rel_files)} files ({used_bytes / 1024**3:.2f} GB) — no empty volume sectors copied",
             f"Destination: Disk {dst_device}",
             f"Per-file SHA-256 verification: {verify}",
         ]
@@ -2315,70 +2436,151 @@ def _try_fast_ventoy_clone(body: dict, q: queue.Queue, tracker: JobTracker,
                 _finish_clone(1, msg)
                 return True
 
-    log(f"Fast Clone: preparing Ventoy bootloader and copying {len(rel_files)} files "
-        f"({used_bytes / (1024**3):.2f} GB) instead of full empty disk ...")
     tracker.mark_irreversible()
-
-    from .jobs import run_prepare
-
-    prep_fs = str(body.get("srcFs") or "EXFAT").strip().upper()
-    if prep_fs in ("FAT", "VFAT", "FAT32"):
-        prep_fs = "FAT32"
-    elif prep_fs not in ("EXFAT", "NTFS", "FAT32"):
-        prep_fs = "EXFAT"
-    prep_label = str(body.get("srcLabel") or "YUMI").strip() or "YUMI"
-    prep_body = {
-        "mode": "install",
-        "label": prep_label,
-        "fs": prep_fs,
-        "nosb": bool(body.get("srcNosb", False)),
-        "fingerprint": body.get("dstFingerprint"),
-        "cancel_event": cancel_event,
-    }
-    if IS_WINDOWS and str(dst_device).isdigit():
-        prep_body["phys_drive"] = int(dst_device)
-    else:
-        prep_body["device"] = dst_device
-
-    prep_q: queue.Queue = queue.Queue()
-    prep_res = {"rc": 1, "device": None}
-
-    def _run_prep():
-        run_prepare(prep_body, prep_q)
-
-    t = threading.Thread(target=_run_prep, daemon=True)
-    t.start()
-    while True:
-        msg = prep_q.get()
-        if msg.get("type") == "done":
-            prep_res["rc"] = int(msg.get("rc", 1))
-            prep_res["device"] = msg.get("device")
-            break
-        q.put(msg)
-    t.join(timeout=2.0)
-
-    if prep_res["rc"] != 0:
-        _finish_clone(prep_res["rc"], "Fast clone bootloader prepare step failed")
-        return True
-
     dst_root: Optional[Path] = None
-    candidates = []
-    if prep_res.get("device"):
-        d_dev = str(prep_res["device"])
-        candidates.append(f"{d_dev}:\\" if (IS_WINDOWS and len(d_dev.rstrip(":\\")) == 1) else d_dev)
-    if not IS_WINDOWS and dst_device:
-        candidates.append(str(dst_device))
-    for _ in range(10):
-        for cand in candidates:
-            dst_root = drive_root(cand)
+
+    if looks_ventoy:
+        log(f"Fast Clone: preparing Ventoy bootloader and copying {len(rel_files)} files "
+            f"({used_bytes / (1024**3):.2f} GB) instead of full empty disk ...")
+        from .jobs import run_prepare
+
+        prep_body = {
+            "mode": "install",
+            "label": prep_label,
+            "fs": prep_fs if prep_fs != "EXT4" else "EXFAT",
+            "nosb": bool(body.get("srcNosb", False)),
+            "fingerprint": body.get("dstFingerprint"),
+            "cancel_event": cancel_event,
+        }
+        if IS_WINDOWS and str(dst_device).isdigit():
+            prep_body["phys_drive"] = int(dst_device)
+        else:
+            prep_body["device"] = dst_device
+
+        prep_q: queue.Queue = queue.Queue()
+        prep_res = {"rc": 1, "device": None}
+
+        def _run_prep():
+            run_prepare(prep_body, prep_q)
+
+        t = threading.Thread(target=_run_prep, daemon=True)
+        t.start()
+        while True:
+            msg = prep_q.get()
+            if msg.get("type") == "done":
+                prep_res["rc"] = int(msg.get("rc", 1))
+                prep_res["device"] = msg.get("device")
+                break
+            q.put(msg)
+        t.join(timeout=2.0)
+
+        if prep_res["rc"] != 0:
+            _finish_clone(prep_res["rc"], "Fast clone bootloader prepare step failed")
+            return True
+
+        candidates = []
+        if prep_res.get("device"):
+            d_dev = str(prep_res["device"])
+            candidates.append(f"{d_dev}:\\" if (IS_WINDOWS and len(d_dev.rstrip(":\\")) == 1) else d_dev)
+        if not IS_WINDOWS and dst_device:
+            candidates.append(str(dst_device))
+        for _ in range(10):
+            for cand in candidates:
+                dst_root = drive_root(cand)
+                if dst_root is not None and dst_root.is_dir():
+                    break
+            if dst_root is not None:
+                break
+            time.sleep(0.5)
+    elif IS_WINDOWS and str(dst_device).isdigit():
+        log(f"Fast Clone: quick-formatting Disk {dst_device} ({prep_fs}) and copying {len(rel_files)} files "
+            f"({used_bytes / (1024**3):.2f} GB) instead of full empty disk ...")
+        dst_letters = [l for l in (body.get("dstLetters") or []) if l]
+        _diskpart_clear_readonly(dst_device, q)
+        for letter in dst_letters:
+            pre_lock = _win32_lock_and_dismount_letter(letter, q, quiet_missing=True)
+            if pre_lock is not None:
+                pre_lock.close()
+        create_lines = [
+            f"sel disk {dst_device}",
+            "clean",
+            "convert mbr",
+            "create partition primary",
+            "active",
+            "exit",
+        ]
+        rc_fmt = _run_diskpart_lines(create_lines, q)
+        if rc_fmt != 0:
+            _finish_clone(1, f"Could not partition Disk {dst_device} for file-only clone.")
+            return True
+        _wait_for_disk_volume(dst_device)
+        assign_line = (
+            f"assign letter={dst_letters[0].rstrip(':\\')[0]}"
+            if dst_letters else "assign"
+        )
+        dp_fs = "fat32" if prep_fs == "FAT32" else prep_fs.lower()
+        format_lines = [
+            f"sel disk {dst_device}",
+            "sel partition 1",
+            f'format fs={dp_fs} quick label="{prep_label}"',
+            assign_line,
+            "exit",
+        ]
+        rc_fmt = _run_diskpart_lines(format_lines, q)
+        if rc_fmt != 0:
+            _finish_clone(1, f"Could not quick-format Disk {dst_device} as {prep_fs}.")
+            return True
+        assigned = (
+            f"{dst_letters[0].rstrip(':\\')[0]}:"
+            if dst_letters else _win_disk_drive_letter(dst_device)
+        )
+        if assigned:
+            _copy_mbr_bootcode_if_bios(src_device, str(dst_device), src_root, assigned, q)
+        for _ in range(10):
+            cand = assigned or _win_disk_drive_letter(dst_device)
+            if cand:
+                dst_root = drive_root(f"{cand}\\")
+                if dst_root is not None and dst_root.is_dir():
+                    break
+            live_let = _win_disk_drive_letter(dst_device)
+            if live_let and live_let != cand:
+                dst_root = drive_root(f"{live_let}\\")
+                if dst_root is not None and dst_root.is_dir():
+                    break
+            time.sleep(0.5)
+    elif not IS_WINDOWS and dst_device:
+        # Linux root path: partition + mkfs + copy used files only
+        log(f"Fast Clone: quick-formatting {dst_device} ({prep_fs}) and copying {len(rel_files)} files ...")
+        qdst = json.dumps(str(dst_device))
+        qlabel = json.dumps(prep_label)
+        mkfs_map = {
+            "FAT32": ("fat32", f"mkfs.vfat -F 32 -n {qlabel}"),
+            "EXFAT": ("ntfs", f"mkfs.exfat -n {qlabel}"),
+            "NTFS": ("ntfs", f"mkfs.ntfs -Q -L {qlabel}"),
+            "EXT4": ("ext4", f"mkfs.ext4 -F -L {qlabel}"),
+        }
+        part_type, mkfs_cmd = mkfs_map.get(prep_fs, mkfs_map["EXFAT"])
+        script = (
+            f"set -euo pipefail\n"
+            f"for P in {qdst}?*; do [ -b \"$P\" ] && umount \"$P\" 2>/dev/null || true; done\n"
+            f"parted -s {qdst} mklabel msdos mkpart primary {part_type} 1MiB 100% set 1 boot on\n"
+            f"udevadm settle 2>/dev/null || sleep 1\n"
+            f"PART={qdst}1\n"
+            f"[ -b \"$PART\" ] || PART={qdst}p1\n"
+            f"{mkfs_cmd} \"$PART\"\n"
+        )
+        rc_fmt = sudo_script(script, q)
+        if rc_fmt != 0:
+            _finish_clone(1, f"Could not quick-format {dst_device} as {prep_fs}.")
+            return True
+        for _ in range(10):
+            dst_root = drive_root(str(dst_device))
             if dst_root is not None and dst_root.is_dir():
                 break
-        if dst_root is not None:
-            break
-        time.sleep(0.5)
+            time.sleep(0.5)
 
     if dst_root is None:
-        msg = "Bootloader prepared on destination, but the partition did not mount yet."
+        msg = "Destination formatted cleanly, but the partition did not mount yet."
         log(msg, "error")
         _finish_clone(1, msg)
         return True
@@ -2389,7 +2591,7 @@ def _try_fast_ventoy_clone(body: dict, q: queue.Queue, tracker: JobTracker,
         verify=verify, cancel_event=cancel_event,
     )
     if rc == 0:
-        log(f"Fast Clone complete ({len(rel_files)} files copied cleanly).", "success")
+        log(f"Fast Clone complete ({len(rel_files)} files copied cleanly, skipped empty disk space).", "success")
     _finish_clone(rc)
     return True
 

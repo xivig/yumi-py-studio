@@ -360,6 +360,48 @@ class TestPartitioningAndFormattingPlans(unittest.TestCase):
             done = [m for m in msgs if m.get("type") == "done"]
             self.assertTrue(done and done[-1].get("rc") == 0)
 
+    def test_fast_general_filesystem_clone_formats_and_copies_files_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = Path(td) / "src_plain"
+            dst_dir = Path(td) / "dst_plain"
+            (src_dir / "Docs").mkdir(parents=True)
+            (src_dir / "Docs" / "notes.txt").write_bytes(b"FILE_ONLY_CLONE_" * 512)
+            dst_dir.mkdir(parents=True)
+
+            q = queue.Queue()
+            with mock.patch("yumi_engine.imaging.IS_WINDOWS", True), \
+                 mock.patch("yumi_engine.imaging.is_elevated", return_value=True), \
+                 mock.patch("yumi_engine.imaging._guard_job_target", return_value={"size_bytes": 32 * 1024**3}), \
+                 mock.patch("yumi_engine.imaging._windows_partition_layout", return_value=[(1048576, 64 * 1024**3)]), \
+                 mock.patch("yumi_engine.imaging._check_target", return_value=(True, "", {})), \
+                 mock.patch("yumi_engine.imaging._windows_disk_identity_by_index", return_value={"serial": "SER_DST", "size_gb": 32.0}), \
+                 mock.patch("yumi_engine.imaging._diskpart_clear_readonly", return_value=0), \
+                 mock.patch("yumi_engine.imaging._run_diskpart_lines", return_value=0) as mock_dp, \
+                 mock.patch("yumi_engine.imaging._wait_for_disk_volume", return_value=True), \
+                 mock.patch("yumi_engine.imaging._win_disk_drive_letter", return_value="Z:"), \
+                 mock.patch("yumi_engine.imaging._copy_mbr_bootcode_if_bios"), \
+                 mock.patch("yumi_engine.imaging._raw_block_copy") as mock_raw, \
+                 mock.patch("yumi_engine.imaging.drive_root", side_effect=lambda p, readonly=False: src_dir if str(p) == str(src_dir) else dst_dir):
+                imaging.run_clone_drive({
+                    "srcDevice": "7", "dstDevice": "6",
+                    "srcBytes": 128 * 1024**3, "dstBytes": 32 * 1024**3,
+                    "srcPath": str(src_dir), "srcHasVentoy": False,
+                    "srcFs": "EXFAT", "srcLabel": "DATAUSB",
+                    "fastClone": True, "verify": True, "expectedSerial": "SER_DST",
+                }, q)
+
+            mock_raw.assert_not_called()
+            self.assertEqual(mock_dp.call_count, 2)
+            self.assertEqual(
+                (dst_dir / "Docs" / "notes.txt").read_bytes(),
+                (src_dir / "Docs" / "notes.txt").read_bytes(),
+            )
+            msgs = []
+            while not q.empty():
+                msgs.append(q.get_nowait())
+            done = [m for m in msgs if m.get("type") == "done"]
+            self.assertTrue(done and done[-1].get("rc") == 0)
+
 
 if __name__ == "__main__":
     unittest.main()

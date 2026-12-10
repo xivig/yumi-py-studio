@@ -295,7 +295,7 @@ class ToolsTabMixin:
             "Copy this drive to another drive", "ERASES THE OTHER DISK", "danger",
             "Copies this drive straight onto a second drive, with no file in between.")
         make_check(clone_box,
-                   "Fast clone — copy bootloader & used files only when possible (much faster)",
+                   "Fast clone — format & copy used files only (skips empty disk space)",
                    self.fast_clone_var)
         make_check(clone_box, "Check the copy afterwards (verifies files or full sectors)",
                    self.verify_clone_var)
@@ -1217,10 +1217,11 @@ class ToolsTabMixin:
         src_drive = self.selected_drive or {}
         fast_clone = bool(getattr(self, "fast_clone_var", None) and self.fast_clone_var.get())
         src_has_ventoy = bool(src_drive.get("has_ventoy") or src_drive.get("has_yumi") or src_drive.get("prepared"))
+        src_has_fs = bool(src_drive.get("path")) and str(src_drive.get("fs") or "").upper() in ("FAT32", "FAT", "EXFAT", "NTFS", "EXT4", "VFAT")
         used_gb = float(src_drive.get("used_gb") or 0.0)
         if src_bytes and dst_bytes and dst_bytes < src_bytes:
-            if fast_clone and src_has_ventoy and used_gb * (1024**3) < max(0, dst_bytes - 128 * 1024 * 1024):
-                pass  # Fast clone reinstalls bootloader cleanly and copies used files only
+            if fast_clone and (src_has_ventoy or src_has_fs) and used_gb * (1024**3) < max(0, dst_bytes - 128 * 1024 * 1024):
+                pass  # Fast clone formats/installs bootloader cleanly and copies used files only
             else:
                 if not messagebox.askyesno(
                     "Destination is smaller",
