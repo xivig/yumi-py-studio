@@ -1,5 +1,15 @@
 # YUMI Py changelog
 
+## 1.1.20
+- **Expanded Auto Download & Install Catalog (108 Distributions)**:
+  - Extended `iso_resolver.py` with `page_link`, `github_latest`, and `json_field` resolvers alongside improved `dirtree` path-prefix/breadcrumb safety, sidecar filtering, and `dir_pattern` subdirectory matching.
+  - Added 52 live-verified distribution sources in `iso_sources.json` (expanding Auto Download and the Install menu's `Download ISO…` support from 56 to 108 distributions, including Ubuntu Server, Linux Mint / LMDE, CentOS Stream, Rocky Linux, AlmaLinux, Fedora Server, OpenSUSE, Arch Linux, CachyOS, EndeavourOS, Garuda, KDE Neon, Manjaro, NixOS, Nobara, ParrotOS, POP!_OS, Proxmox, Solus, Tails, TrueNAS, Void Linux, Zorin OS, Rescuezilla, SystemRescue, Ultimate Boot CD, Hiren's BootCD PE, Memtest86+, and more).
+  - Added safe `.zip` boot image extraction (`_extract_boot_image_from_zip` with Zip-Slip and symlink guards) in `yumi_engine/jobs.py` so zipped ISO releases such as `Memtest86+` unpack directly into bootable images on the drive.
+- **Elite Studio Auto Download Picker (`yumi/ui/tabs/download_tab.py`)**:
+  - Redesigned the `Add Distros` selection dialog with a Studio header card, styled search bar (`Ctrl+F` focus, `Escape` clear/close), live category filter chips with counts, pre-built hover/selected distro cards with category color stripes, persistence/source badges, anti-aliased checkboxes, and `Select Visible` / `Clear` bulk controls.
+- **Windows Nuitka Build Script (`build-onefile.bat`)**:
+  - Added `:detect_runtime_dlls` to automatically enable `--include-windows-runtime-dlls=yes` when Visual Studio's `VC\Redist\MSVC` contains `vcruntime140.dll`, falling back to `=no` when absent (with `YUMI_INCLUDE_RUNTIME_DLLS` override support).
+
 ## 1.1.19
 - **Bootstrap 5 Studio UI & Responsive Layout**:
   - Redesigned theme palettes (`yumi_engine/theme.py`) with Bootstrap 5 design tokens (`bs_primary`, `bs_indigo`, semantic alert/badge/button styles) across both Dark and Light modes, paired with custom vector-drawn Bootstrap Icons (`yumi/ui/icons.py`).

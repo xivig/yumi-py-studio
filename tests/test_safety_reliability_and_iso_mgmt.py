@@ -384,6 +384,80 @@ class TestIsoDownloadManagementAndMirrors(unittest.TestCase):
         self.assertTrue(dest_iso.is_file())
         self.assertEqual(hashlib.sha256(dest_iso.read_bytes()).hexdigest(), expected_sha)
 
+    def test_new_iso_resolver_types_and_catalog_coverage(self):
+        import json as _json
+
+        self.assertTrue(iso_resolver.has_download({"type": "page_link", "url": "https://a.example/dl", "pattern": "*.iso"}))
+        self.assertTrue(iso_resolver.has_download({"type": "github_latest", "repo": "org/repo", "pattern": "*.iso"}))
+        self.assertTrue(iso_resolver.has_download({"type": "json_field", "url": "https://a.example/api", "field": "url"}))
+        self.assertFalse(iso_resolver.has_download({"type": "unsupported", "reason": "no_source"}))
+
+        def fake_open(url, timeout=15, method="GET", extra_headers=None):
+            if url == "https://dl.example/page":
+                html = b'<a href="x-1.0.iso.sha256">sha</a><a href="files/x-2.0-amd64.iso">dl</a>'
+                return _HttpStream(html, headers={"Content-Type": "text/html"}, url=url)
+            if url == "https://api.github.com/repos/org/repo/releases/latest":
+                body = _json.dumps({
+                    "assets": [
+                        {"name": "app-1.0.iso.sha256", "browser_download_url": "https://gh.example/app-1.0.iso.sha256"},
+                        {"name": "app-1.0-x86_64.iso", "browser_download_url": "https://gh.example/app-1.0-x86_64.iso"},
+                    ]
+                }).encode("utf-8")
+                return _HttpStream(body, headers={"Content-Type": "application/json"}, url=url)
+            if url == "https://api.example/build":
+                return _HttpStream(b'{"url": "https://cdn.example/pop-24.04.iso"}', headers={"Content-Type": "application/json"}, url=url)
+            if url == "https://mirror.example/release/":
+                return _HttpStream(b'<a href="/release/20261206/">20261206/</a><a href="other-1/">other-1/</a>', headers={"Content-Type": "text/html"}, url=url)
+            if url == "https://mirror.example/release/20261206/":
+                return _HttpStream(b'<a href="cld-20261206-x86_64.iso">cld</a>', headers={"Content-Type": "text/html"}, url=url)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with mock.patch("iso_resolver._open", side_effect=fake_open):
+            self.assertEqual(
+                iso_resolver.resolve({"type": "page_link", "url": "https://dl.example/page", "pattern": "x-*.iso"}),
+                "https://dl.example/files/x-2.0-amd64.iso",
+            )
+            self.assertEqual(
+                iso_resolver.resolve({"type": "github_latest", "repo": "org/repo", "pattern": "app-*.iso"}),
+                "https://gh.example/app-1.0-x86_64.iso",
+            )
+            self.assertEqual(
+                iso_resolver.resolve({"type": "json_field", "url": "https://api.example/build", "field": "url"}),
+                "https://cdn.example/pop-24.04.iso",
+            )
+            self.assertEqual(
+                iso_resolver.resolve({"type": "dirtree", "base": "https://mirror.example/release/", "pattern": "cld-*.iso", "max_hops": 1}),
+                "https://mirror.example/release/20261206/cld-20261206-x86_64.iso",
+            )
+
+        repo_root = Path(__file__).resolve().parent.parent
+        distros = _json.loads((repo_root / "distros.json").read_text(encoding="utf-8"))["distros"]
+        sources = _json.loads((repo_root / "iso_sources.json").read_text(encoding="utf-8"))["entries"]
+        self.assertEqual(set(sources.keys()), {d["name"] for d in distros})
+        available = [name for name, entry in sources.items() if iso_resolver.has_download(entry)]
+        self.assertGreaterEqual(len(available), 108)
+
+    def test_extract_boot_image_from_zip_and_zip_slip_rejection(self):
+        import zipfile
+
+        dest = self.drive / "YUMI" / "System-Tools"
+        dest.mkdir(parents=True, exist_ok=True)
+        good_zip = dest / "mt86plus.iso.zip"
+        with zipfile.ZipFile(good_zip, "w") as zf:
+            zf.writestr("mt86plus_9.10_x86_64.iso", b"ISO_DATA" * 16)
+            zf.writestr("README.txt", b"readme")
+
+        out = jobs._extract_boot_image_from_zip(good_zip, dest)
+        self.assertIsNotNone(out)
+        self.assertEqual(out.name, "mt86plus_9.10_x86_64.iso")
+        self.assertTrue(out.is_file())
+
+        bad_zip = dest / "evil.zip"
+        with zipfile.ZipFile(bad_zip, "w") as zf:
+            zf.writestr("../../evil.iso", b"BAD")
+        with self.assertRaises(RuntimeError):
+            jobs._extract_boot_image_from_zip(bad_zip, dest)
+
     def test_wipe_drive_reconfirms_identity_validates_layout_and_handles_cancel(self):
         import threading
 

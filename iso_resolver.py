@@ -59,6 +59,7 @@ except ImportError:          # used without the yumi_engine folder
         pass
 
 import fnmatch
+import json
 import re
 import ssl
 import urllib.error
@@ -263,9 +264,60 @@ def _fetch_links(url: str, timeout: int = DEFAULT_TIMEOUT) -> list[str]:
     return parser.hrefs
 
 
-_VERSION_DIR_RE = re.compile(r"^\d+(\.\d+)*/?$")
-_NAMED_HOP_FALLBACKS = ("release", "workstation", "x86_64", "amd64", "iso", "live", "spins")
+_VERSION_DIR_RE = re.compile(r"^\d+(\.\d+)*([.-]\d+)*$")
+_NAMED_HOP_FALLBACKS = (
+    "current", "latest", "stable", "release", "workstation", "desktop",
+    "server", "baseos", "isos", "iso", "x86_64", "amd64", "64bit",
+    "live", "spins", "images", "x86",
+)
 _NAMED_HOP_PRIORITY = {name: i for i, name in enumerate(_NAMED_HOP_FALLBACKS)}
+_SKIP_SIDE_FILE_EXTS = (
+    ".sha256", ".sha256sum", ".sha512", ".sha512sum", ".sha1", ".md5",
+    ".asc", ".sig", ".gpg", ".torrent", ".manifest", ".txt", ".list",
+    ".zsync", ".metalink", ".sbom.xz", ".info", ".log", ".html", ".htm",
+)
+_INLINE_ISO_URL_RE = re.compile(
+    r"""https?://[^\s"'<>\\]+?\.(?:iso|img|zip|7z|img\.xz|img\.gz|img\.zst)(?=["'\s<>\\]|$)""",
+    re.I,
+)
+
+
+def _is_side_file(name: str) -> bool:
+    low = name.lower().split("?", 1)[0]
+    return low.endswith(_SKIP_SIDE_FILE_EXTS)
+
+
+def _match_patterns(filename: str, pattern: str) -> bool:
+    pats = [p.strip() for p in pattern.split(";") if p.strip()]
+    return any(fnmatch.fnmatch(filename, p) or fnmatch.fnmatch(filename.lower(), p.lower()) for p in pats)
+
+
+def _pick_best_candidate(items: list[tuple[str, str]], prefer_non_server: bool = True) -> str:
+    """Rank ``(leaf_name, url_or_href)`` pairs using the same desktop/final/arch rules."""
+    if prefer_non_server:
+        non_server = [it for it in items if "server" not in it[0].lower()]
+        if non_server:
+            items = non_server
+    final = [it for it in items if not _PRERELEASE_RE.search(it[0].lower())]
+    if final:
+        items = final
+    return max(items, key=lambda it: _iso_candidate_score(it[0]))[1]
+
+
+def _fetch_text(url: str, timeout: int = DEFAULT_TIMEOUT, extra_headers: Optional[dict] = None) -> tuple[str, str]:
+    try:
+        with _open(url, timeout=timeout, extra_headers=extra_headers) as resp:
+            return resp.geturl(), resp.read(2_000_000).decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        if e.code in (307, 308):
+            loc = e.headers.get("Location")
+            if loc:
+                target = urllib.parse.urljoin(url, loc)
+                with _open(target, timeout=timeout, extra_headers=extra_headers) as resp:
+                    return resp.geturl(), resp.read(2_000_000).decode("utf-8", errors="replace")
+        raise ResolveError(f"Couldn't reach {url}: {e}") from e
+    except urllib.error.URLError as e:
+        raise ResolveError(f"Couldn't reach {url}: {e}") from e
 
 
 _PRERELEASE_RE = re.compile(r"[-_.~](rc|beta|alpha|pre)[-_.]?\d*([-_.]|$)")
@@ -306,36 +358,25 @@ def _version_key(name: str):
     return [int(p) for p in name.rstrip("/").split(".") if p.isdigit()]
 
 
-def _resolve_dirtree(base_url: str, pattern: str, max_hops: int = 3) -> str:
+def _resolve_dirtree(base_url: str, pattern: str, max_hops: int = 3, dir_pattern: str = "") -> str:
     """
     Walk an Apache/nginx-style directory index. At each hop:
       1. If a filename in the current directory matches `pattern`
          (fnmatch glob, taken straight from distros.json), return it.
-      2. Otherwise descend into version-numbered subfolders, highest first
-         (e.g. try '26.10/' before '24.04/'), then named fallback folders
-         ('release/', 'x86_64/', ...).
+      2. Otherwise descend into matching `dir_pattern` folders (if configured),
+         version-numbered subfolders highest first (e.g. '26.10/' before '24.04/'),
+         then named fallback folders ('current/', 'release/', 'x86_64/', ...).
     Gives up after max_hops descents down any one path.
-
-    Backtracks across siblings: if the highest-numbered subfolder turns out
-    to be a dead end (no match found anywhere below it within the hop
-    budget), the next-highest sibling is tried instead, and so on. This
-    matters because release servers commonly pre-create a folder for the
-    *next* dev cycle (e.g. cdimage.ubuntu.com/kubuntu/releases/26.10/)
-    months before it actually ships - it sorts higher than the current
-    stable release but only contains empty daily-snapshot scaffolding, not
-    a real ISO. Picking the single highest folder and committing to it
-    (the original approach) walked straight into that empty folder and
-    dead-ended instead of falling back to the real current release.
     """
     url = base_url if base_url.endswith("/") else base_url + "/"
-    found = _resolve_dirtree_at(url, pattern, max_hops)
+    found = _resolve_dirtree_at(url, pattern, max_hops, dir_pattern=dir_pattern)
     if found is None:
         raise ResolveError(f"No file matching {pattern!r} found under {base_url} "
                             f"(within {max_hops} hops)")
     return found
 
 
-def _resolve_dirtree_at(url: str, pattern: str, hops_left: int) -> Optional[str]:
+def _resolve_dirtree_at(url: str, pattern: str, hops_left: int, dir_pattern: str = "") -> Optional[str]:
     """One node of the backtracking search used by _resolve_dirtree. Returns
     a direct URL on success, or None if this subtree is a dead end (caller
     tries the next sibling instead of raising)."""
@@ -347,49 +388,64 @@ def _resolve_dirtree_at(url: str, pattern: str, hops_left: int) -> Optional[str]
     def _leaf_name(href: str) -> str:
         return urllib.parse.unquote(href.rstrip("/").rsplit("/", 1)[-1])
 
-    pats = [p.strip() for p in pattern.split(";") if p.strip()]
     matches = [
-        h for h in hrefs
-        if not h.endswith("/") and any(fnmatch.fnmatch(_leaf_name(h), p) for p in pats)
+        (_leaf_name(h), h) for h in hrefs
+        if not h.endswith("/") and not _is_side_file(_leaf_name(h))
+        and _match_patterns(_leaf_name(h), pattern)
     ]
     if matches:
         # Loose patterns like "ubuntu-*.iso" also match the server ISO
         # sitting in the same directory. Prefer non-server variants
         # unless a server image is literally the only thing that matched.
-        non_server = [m for m in matches if "server" not in m.lower()]
-        if non_server:
-            matches = non_server
-        # Release candidates / betas sit next to the real releases in some folders
-        # (Alpine's latest-stable keeps 3.24.0_rc1 beside 3.24.4) - skip them when a
-        # final release is there too.
-        final = [m for m in matches if not _PRERELEASE_RE.search(m.lower())]
-        if final:
-            matches = final
-        best = max(matches, key=lambda h: _iso_candidate_score(_leaf_name(h)))
+        best = _pick_best_candidate(matches, prefer_non_server="server" not in pattern.lower())
         return urllib.parse.urljoin(url, best)
 
     if hops_left <= 0:
         return None
 
-    def _descend(name: str) -> str:
+    def _descend(name: str) -> Optional[str]:
         sub = urllib.parse.urljoin(url, name)
-        return sub if sub.endswith("/") else sub + "/"
+        if not sub.endswith("/"):
+            sub += "/"
+        return sub if sub.startswith(url) and sub != url else None
+
+    seen_subs: set[str] = set()
+    ordered_subs: list[str] = []
+
+    def _queue_sub(href: str) -> None:
+        sub = _descend(href)
+        if sub and sub not in seen_subs:
+            seen_subs.add(sub)
+            ordered_subs.append(sub)
+
+    dir_hrefs = [h for h in hrefs if h.endswith("/") and _leaf_name(h) not in ("", ".", "..")]
+
+    if dir_pattern:
+        matched_dirs = sorted(
+            (h for h in dir_hrefs if _match_patterns(_leaf_name(h), dir_pattern)),
+            key=lambda h: _natural_key(_leaf_name(h)),
+            reverse=True,
+        )[:3]
+        for d in matched_dirs:
+            _queue_sub(d)
 
     version_dirs = sorted(
-        (h for h in hrefs if _VERSION_DIR_RE.match(h)),
-        key=_version_key, reverse=True,
+        (h for h in dir_hrefs if _VERSION_DIR_RE.match(_leaf_name(h))),
+        key=lambda h: _version_key(_leaf_name(h).replace("-", ".")),
+        reverse=True,
     )[:3]
     for d in version_dirs:
-        result = _resolve_dirtree_at(_descend(d), pattern, hops_left - 1)
-        if result is not None:
-            return result
+        _queue_sub(d)
 
     named = sorted(
-        (h for h in hrefs if h.rstrip("/").lower() in _NAMED_HOP_PRIORITY),
-        key=lambda h: (_NAMED_HOP_PRIORITY[h.rstrip("/").lower()], h.lower()),
+        (h for h in dir_hrefs if _leaf_name(h).lower() in _NAMED_HOP_PRIORITY),
+        key=lambda h: (_NAMED_HOP_PRIORITY[_leaf_name(h).lower()], _leaf_name(h).lower()),
     )
     for d in named:
-        result = _resolve_dirtree_at(_descend(d), pattern, hops_left - 1)
+        _queue_sub(d)
+
+    for sub in ordered_subs:
+        result = _resolve_dirtree_at(sub, pattern, hops_left - 1, dir_pattern=dir_pattern)
         if result is not None:
             return result
 
@@ -405,6 +461,86 @@ def _resolve_sourceforge_latest(url: str) -> str:
         raise ResolveError(f"SourceForge latest-download check failed: {e}") from e
 
 
+def _resolve_page_link(url: str, pattern: str) -> str:
+    """Fetch an official download page and extract the best matching image URL."""
+    final_url, html = _fetch_text(
+        url, extra_headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    )
+    parser = _LinkExtractor()
+    parser.feed(html)
+    candidates: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for href in parser.hrefs:
+        abs_url = urllib.parse.urljoin(final_url, href)
+        if not abs_url.startswith(("http://", "https://")) or abs_url in seen:
+            continue
+        leaf = urllib.parse.unquote(urllib.parse.urlsplit(abs_url).path.rstrip("/").rsplit("/", 1)[-1])
+        if not leaf or _is_side_file(leaf):
+            continue
+        if _match_patterns(leaf, pattern):
+            seen.add(abs_url)
+            candidates.append((leaf, abs_url))
+    if not candidates:
+        for m in _INLINE_ISO_URL_RE.findall(html):
+            if m in seen:
+                continue
+            leaf = urllib.parse.unquote(urllib.parse.urlsplit(m).path.rstrip("/").rsplit("/", 1)[-1])
+            if leaf and not _is_side_file(leaf) and _match_patterns(leaf, pattern):
+                seen.add(m)
+                candidates.append((leaf, m))
+    if not candidates:
+        raise ResolveError(f"No download link matching {pattern!r} found on {url}")
+    return _pick_best_candidate(candidates, prefer_non_server="server" not in pattern.lower())
+
+
+def _resolve_github_latest(repo: str, pattern: str, include_all_releases: bool = False) -> str:
+    """Resolve an ISO/image asset from GitHub Releases API."""
+    api_url = (
+        f"https://api.github.com/repos/{repo}/releases?per_page=10"
+        if include_all_releases
+        else f"https://api.github.com/repos/{repo}/releases/latest"
+    )
+    _, raw = _fetch_text(api_url, extra_headers={"Accept": "application/vnd.github+json"})
+    try:
+        payload = json.loads(raw)
+    except ValueError as e:
+        raise ResolveError(f"Invalid GitHub JSON from {api_url}: {e}") from e
+    releases = payload if isinstance(payload, list) else [payload]
+    for rel in releases:
+        if not isinstance(rel, dict):
+            continue
+        assets = rel.get("assets") or []
+        matches = []
+        for a in assets:
+            name = (a.get("name") or "").strip()
+            dl_url = (a.get("browser_download_url") or "").strip()
+            if not name or not dl_url or _is_side_file(name):
+                continue
+            if _match_patterns(name, pattern):
+                matches.append((name, dl_url))
+        if matches:
+            return _pick_best_candidate(matches, prefer_non_server="server" not in pattern.lower())
+    raise ResolveError(f"No GitHub release asset matching {pattern!r} in {repo}")
+
+
+def _resolve_json_field(url: str, field: str = "url") -> str:
+    """Resolve a direct URL from a JSON API endpoint (e.g. Pop!_OS build API)."""
+    _, raw = _fetch_text(url, extra_headers={"Accept": "application/json"})
+    try:
+        data = json.loads(raw)
+    except ValueError as e:
+        raise ResolveError(f"Invalid JSON from {url}: {e}") from e
+    cur: Any = data
+    for part in field.split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            raise ResolveError(f"JSON field {field!r} missing in {url}")
+    if not isinstance(cur, str) or not cur.startswith(("http://", "https://")):
+        raise ResolveError(f"JSON field {field!r} in {url} is not an HTTP URL")
+    return cur
+
+
 def _resolve_single(entry: dict) -> str:
     t = entry.get("type")
 
@@ -415,8 +551,25 @@ def _resolve_single(entry: dict) -> str:
         return _resolve_sourceforge_latest(entry["url"])
 
     if t == "dirtree":
-        return _resolve_dirtree(entry["base"], entry["pattern"],
-                                 entry.get("max_hops", 3))
+        return _resolve_dirtree(
+            entry["base"],
+            entry["pattern"],
+            entry.get("max_hops", 3),
+            dir_pattern=entry.get("dir_pattern", ""),
+        )
+
+    if t == "page_link":
+        return _resolve_page_link(entry["url"], entry["pattern"])
+
+    if t == "github_latest":
+        return _resolve_github_latest(
+            entry["repo"],
+            entry["pattern"],
+            include_all_releases=bool(entry.get("all_releases", False)),
+        )
+
+    if t == "json_field":
+        return _resolve_json_field(entry["url"], entry.get("field", "url"))
 
     raise ResolveError(f"No resolver implemented for type={t!r}")
 
@@ -480,5 +633,10 @@ def resolve(entry: dict) -> str:
 def has_download(entry: Optional[dict]) -> bool:
     """Cheap, no-network check for whether to show the Download button at all."""
     return bool(entry) and entry.get("type") in (
-        "direct_file", "sourceforge_latest", "dirtree"
+        "direct_file",
+        "sourceforge_latest",
+        "dirtree",
+        "page_link",
+        "github_latest",
+        "json_field",
     )

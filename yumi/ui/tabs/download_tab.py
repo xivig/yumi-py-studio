@@ -265,35 +265,27 @@ class DownloadTabMixin:
 
         threading.Thread(target=work, daemon=True).start()
 
+    @staticmethod
+    def _autodl_source_badge(source_entry: Optional[dict]) -> str:
+        t = (source_entry or {}).get("type", "")
+        return {
+            "dirtree": "Mirror",
+            "github_latest": "GitHub",
+            "sourceforge_latest": "SourceForge",
+            "page_link": "Official Page",
+            "json_field": "Official API",
+            "direct_file": "Direct",
+        }.get(t, "Auto")
+
     def _open_autodl_picker(self):
         win = tk.Toplevel(self)
         _apply_window_chrome(win)
-        win.title("Add Distros")
+        win.title("Add Distros to Auto Download")
         win.configure(bg=C["bg"])
-        win.geometry(f"{scaled_window(460)}x{scaled_window(580)}")
+        win.geometry(f"{scaled_window(680)}x{scaled_window(700)}")
+        win.minsize(scaled_window(520), scaled_window(480))
         win.transient(self)
-
-        tk.Label(win, text="Select Distros to Download", bg=C["bg"], fg=C["text"],
-                 font=UF(11, "bold")).pack(anchor="w", padx=14, pady=(14, 6))
-
-        search_var = tk.StringVar()
-        search = styled_entry(win, textvariable=search_var)
-        search.pack(fill="x", padx=14, pady=(0, 10), ipady=5, ipadx=6)
-        search.focus_set()
-
-        list_frame = tk.Frame(win, bg=C["panel"], highlightthickness=1,
-                              highlightbackground=C["border"])
-        list_frame.pack(fill="both", expand=True, padx=14)
-        canvas = tk.Canvas(list_frame, bg=C["panel"], highlightthickness=0)
-        _attach_wheel_scroll(canvas)
-        vs = styled_scrollbar(list_frame, command=canvas.yview)
-        vs.pack(side="right", fill="y")
-        canvas.pack(side="left", fill="both", expand=True)
-        canvas.configure(yscrollcommand=vs.set)
-        inner = tk.Frame(canvas, bg=C["panel"])
-        inner_win = canvas.create_window((0, 0), window=inner, anchor="nw")
-        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.bind("<Configure>", lambda e: canvas.itemconfig(inner_win, width=e.width))
+        win.grab_set()
 
         current_key = self._autodl_drive_key(self.selected_drive)
         already_queued = {it["name"] for it in self._autodl_queue
@@ -303,43 +295,535 @@ class DownloadTabMixin:
                         if iso_resolver and iso_resolver.has_download(ISO_SOURCES.get(d["name"]))
                         and d["name"] not in already_queued
                         and d["name"] not in already_installed]
+
+        # ── Header ────────────────────────────────────────────────────────────
+        hdr_card = RoundedCard(
+            win, bg=C["panel"], border=C["border"],
+            outer_bg=C["bg"], radius=scaled(12), padx=scaled(14), pady=scaled(12), pad=2,
+        )
+        hdr_card.pack(fill="x", padx=scaled(16), pady=(scaled(14), scaled(10)))
+        hdr = hdr_card.body
+
+        ico_box = RoundedCard(
+            hdr, bg=C["accent_soft"], border=C["accent"], outer_bg=C["panel"],
+            radius=scaled(10), padx=scaled(8), pady=scaled(8), pad=2,
+        )
+        ico_box.pack(side="left", padx=(0, scaled(12)))
+        ico_cv = tk.Canvas(ico_box.body, width=scaled(20), height=scaled(20),
+                           bg=C["accent_soft"], highlightthickness=0, bd=0)
+        ico_cv.pack()
+        draw_bs_icon(ico_cv, "cloud-arrow-down", C["accent"], size=scaled(20))
+
+        title_col = tk.Frame(hdr, bg=C["panel"])
+        title_col.pack(side="left", fill="x", expand=True)
+        tk.Label(title_col, text="Select Distros to Download", bg=C["panel"], fg=C["text"],
+                 font=UF(12, "bold"), anchor="w").pack(fill="x")
+        tk.Label(title_col, text="Stream verified ISOs straight onto your prepared YUMI drive.",
+                 bg=C["panel"], fg=C["muted"], font=UF(9), anchor="w").pack(fill="x", pady=(1, 0))
+
+        avail_badge = RoundedBadge(
+            hdr, text=f"{len(downloadable)} available",
+            bg=C["accent_soft"], fg=C["accent"], border=C["accent"],
+            outer_bg=C["panel"], font=UF(8, "bold"), padx=10, pady=3,
+        )
+        avail_badge.pack(side="right", padx=(scaled(10), 0))
+
+        # ── Search bar ────────────────────────────────────────────────────────
+        placeholder = "Search distros, categories, or descriptions…"
+        search_var = tk.StringVar()
+        search_card = RoundedCard(
+            win, bg=C["entry_bg"], border=C["border"],
+            outer_bg=C["bg"], radius=scaled(10), padx=0, pady=0, pad=1,
+        )
+        search_card.pack(fill="x", padx=scaled(16), pady=(0, scaled(10)))
+        sbar = search_card.body
+        scv = tk.Canvas(sbar, width=scaled(18), height=scaled(18),
+                        bg=C["entry_bg"], highlightthickness=0, bd=0)
+        scv.pack(side="left", padx=(scaled(10), scaled(6)), pady=scaled(7))
+        draw_bs_icon(scv, "search", C["muted"], size=scaled(15))
+        search_entry = tk.Entry(
+            sbar, textvariable=search_var, bg=C["entry_bg"], fg=C["muted"],
+            insertbackground=C["text"], relief="flat", font=UF(10), bd=0,
+        )
+        search_entry.pack(side="left", fill="x", expand=True, ipady=scaled(6))
+        search_clear = tk.Label(
+            sbar, text="\u2715", bg=C["entry_bg"], fg=C["muted"],
+            font=UF(9), cursor="hand2", padx=scaled(10),
+        )
+        search_entry.insert(0, placeholder)
+
+        def _query_text() -> str:
+            q = search_var.get().strip()
+            return "" if q == placeholder else q.lower()
+
+        def _on_search_in(_e=None):
+            search_card.set_colors(border=C["accent"])
+            if search_entry.get() == placeholder:
+                search_entry.delete(0, END)
+            search_entry.configure(fg=C["text"])
+
+        def _on_search_out(_e=None):
+            search_card.set_colors(border=C["border"])
+            if not search_entry.get().strip():
+                search_entry.delete(0, END)
+                search_entry.insert(0, placeholder)
+                search_entry.configure(fg=C["muted"])
+
+        search_entry.bind("<FocusIn>", _on_search_in)
+        search_entry.bind("<FocusOut>", _on_search_out)
+        search_clear.bind("<Button-1>", lambda _e: (search_var.set(""), search_entry.focus_set()))
+
+        # ── Category filter chips ─────────────────────────────────────────────
+        cat_counts: Dict[str, int] = {}
+        for d in downloadable:
+            c = d.get("cat", "Linux-ISOs")
+            cat_counts[c] = cat_counts.get(c, 0) + 1
+
+        cat_wrap = tk.Frame(win, bg=C["bg"])
+        cat_wrap.pack(fill="x", padx=scaled(16), pady=(0, scaled(8)))
+        active_cat = {"id": "all"}
+        chip_widgets: Dict[str, object] = {}
+        chip_order: List[object] = []
+
+        class _PickerChip(tk.Canvas):
+            def __init__(self, parent, cid: str, label_txt: str, dot_hex: Optional[str], active: bool = False):
+                self._cid = cid
+                self._label = label_txt
+                self._dot_hex = dot_hex
+                self._active = active
+                self._hovered = False
+                self._imgs: list = []
+                try:
+                    import tkinter.font as _tkfont
+                    f_bold = _tkfont.Font(font=UF(8, "bold"))
+                    tw = f_bold.measure(label_txt)
+                    th = f_bold.metrics("linespace")
+                except Exception:
+                    tw, th = max(36, len(label_txt) * 7), 14
+                dot_sp = scaled(11) if dot_hex else 0
+                cw = max(scaled(44), tw + scaled(20) + dot_sp)
+                ch = max(scaled(25), th + scaled(8))
+                super().__init__(parent, width=cw, height=ch, bg=C["bg"],
+                                 highlightthickness=0, bd=0, cursor="hand2")
+                self._cw, self._ch = cw, ch
+                self._draw()
+                self.bind("<Button-1>", lambda _e: _select_cat(self._cid))
+                self.bind("<Enter>", lambda _e: self._set_hover(True))
+                self.bind("<Leave>", lambda _e: self._set_hover(False))
+
+            def set_active(self, on: bool):
+                if self._active != on:
+                    self._active = on
+                    self._draw()
+
+            def _set_hover(self, on: bool):
+                if self._hovered != on:
+                    self._hovered = on
+                    if not self._active:
+                        self._draw()
+
+            def _draw(self):
+                self.delete("all")
+                self._imgs.clear()
+                w, h = self._cw, self._ch
+                r = max(4, h // 2)
+                dot_c = self._dot_hex or C["accent"]
+                if self._active:
+                    if self._dot_hex:
+                        fill_c = _blend_hex(C["panel"], dot_c, 0.22 if THEME == "dark" else 0.14)
+                        border_c = dot_c
+                        fg_c = C["text"] if THEME == "dark" else _blend_hex(dot_c, "#000000", 0.45)
+                    else:
+                        fill_c = C["accent"]
+                        border_c = C["accent"]
+                        fg_c = "#ffffff"
+                    fnt = UF(8, "bold")
+                elif self._hovered:
+                    fill_c, border_c, fg_c = C["panel2"], C.get("border_hi", C["accent"]), C["text"]
+                    fnt = UF(8, "normal")
+                else:
+                    fill_c, border_c, fg_c = C["panel"], C["border"], C["muted"]
+                    fnt = UF(8, "normal")
+
+                img = _make_round_rect_img(w, h, r, fill_c, border_c, C["bg"], master=self)
+                if img is not None:
+                    self._imgs.append(img)
+                    self.create_image(0, 0, anchor="nw", image=img)
+                else:
+                    self.create_rectangle(1, 1, w - 1, h - 1, fill=fill_c, outline=border_c)
+
+                if self._dot_hex:
+                    dr = scaled(3.2)
+                    cx = scaled(11) + dr
+                    cy = h / 2
+                    dc = dot_c if (self._active or self._hovered) else _blend_hex(fill_c, dot_c, 0.78)
+                    self.create_oval(cx - dr, cy - dr, cx + dr, cy + dr, fill=dc, outline="")
+                    self.create_text(cx + dr + scaled(6), cy, text=self._label, fill=fg_c, font=fnt, anchor="w")
+                else:
+                    self.create_text(w / 2, h / 2, text=self._label, fill=fg_c, font=fnt, anchor="center")
+
+        def _reflow_chips(_e=None):
+            avail_w = cat_wrap.winfo_width()
+            if avail_w <= 10:
+                avail_w = scaled(630)
+            gx, gy = scaled(6), scaled(6)
+            x, y, row_h = 0, 0, 0
+            for chp in chip_order:
+                cw, ch = chp._cw, chp._ch
+                if x > 0 and x + cw > avail_w:
+                    x = 0
+                    y += row_h + gy
+                    row_h = 0
+                chp.place(x=x, y=y, width=cw, height=ch)
+                x += cw + gx
+                row_h = max(row_h, ch)
+            total_h = y + row_h
+            if total_h > 0 and cat_wrap.winfo_reqheight() != total_h:
+                cat_wrap.configure(height=total_h)
+
+        all_chp = _PickerChip(cat_wrap, "all", f"All ({len(downloadable)})", None, active=True)
+        chip_widgets["all"] = all_chp
+        chip_order.append(all_chp)
+        for cat_id, cat_info in CATEGORIES.items():
+            cnt = cat_counts.get(cat_id, 0)
+            if not cnt:
+                continue
+            lbl = cat_info.get("label", cat_id)
+            chp = _PickerChip(cat_wrap, cat_id, f"{lbl} ({cnt})", CAT_COLORS.get(cat_id, C["accent"]))
+            chip_widgets[cat_id] = chp
+            chip_order.append(chp)
+        cat_wrap.bind("<Configure>", _reflow_chips)
+
+        # ── Toolbar: count + quick bulk toggles ───────────────────────────────
+        toolbar = tk.Frame(win, bg=C["bg"])
+        toolbar.pack(fill="x", padx=scaled(16), pady=(0, scaled(6)))
+        showing_lbl = tk.Label(toolbar, text="", bg=C["bg"], fg=C["muted"], font=UF(8))
+        showing_lbl.pack(side="left")
+
+        # ── Scrollable card list ──────────────────────────────────────────────
+        list_outer_box = RoundedCard(
+            win, bg=C["bg"], border=C["border"], outer_bg=C["bg"],
+            radius=scaled(10), padx=scaled(6), pady=scaled(6), pad=1,
+        )
+        list_outer_box.pack(fill="both", expand=True, padx=scaled(16))
+
+        desc_labels: List[tk.Label] = []
+
+        def _sync_wrap(width: int):
+            wl = max(scaled(240), width - scaled(96))
+            for lbl in desc_labels:
+                try:
+                    if lbl.winfo_exists():
+                        lbl.configure(wraplength=wl)
+                except Exception:
+                    pass
+
+        _, canvas, inner, schedule_scroll = _make_scrollable_container(
+            list_outer_box.body, bg=C["bg"], on_resize=_sync_wrap,
+        )
+
+        # ── Footer ────────────────────────────────────────────────────────────
+        divider(win).pack(fill="x", padx=scaled(16), pady=(scaled(10), 0))
+        pick_bottom = tk.Frame(win, bg=C["bg"])
+        pick_bottom.pack(fill="x", padx=scaled(16), pady=scaled(12))
+
+        sel_badge = RoundedBadge(
+            pick_bottom, text="0 selected", bg=C["panel2"], fg=C["muted"],
+            border=C["border"], outer_bg=C["bg"], font=UF(8, "bold"), padx=10, pady=4,
+        )
+        sel_badge.pack(side="left")
+
+        add_btn = styled_button(
+            pick_bottom, "Add Selected", lambda: add_selected(),
+            accent=True, bold=True, icon="plus-circle", state="disabled",
+        )
+        add_btn.pack(side="right")
+        styled_button(pick_bottom, "Cancel", win.destroy).pack(side="right", padx=(0, scaled(8)))
+
+        # ── Pre-build all distro cards once for instant filtering ─────────────
+        row_items: List[dict] = []
         check_vars: Dict[str, tk.BooleanVar] = {}
-        row_widgets: List[tk.Widget] = []
 
-        def rebuild(filter_text: str = ""):
-            for w in row_widgets:
-                w.destroy()
-            row_widgets.clear()
-            ft = filter_text.lower().strip()
-            for d in downloadable:
-                if ft and ft not in d["name"].lower():
-                    continue
-                var = check_vars.setdefault(d["name"], tk.BooleanVar(value=False))
-                icon = CAT_ICONS.get(d.get("cat", ""), "•")
-                row = tk.Checkbutton(inner, text=f"  {icon}  {d['name']}", variable=var,
-                                     bg=C["panel"], fg=C["text"], activebackground=C["panel2"],
-                                     activeforeground=C["text"],
-                                     selectcolor=C["panel2"], font=UF(9), bd=0,
-                                     highlightthickness=0, anchor="w", cursor="hand2",
-                                     pady=4)
-                row.pack(fill="x", padx=6, pady=1)
-                row_widgets.append(row)
+        def _draw_checkbox(cv: tk.Canvas, checked: bool, card_bg: str):
+            cv.delete("all")
+            cv.configure(bg=card_bg)
+            sz = scaled(20)
+            if checked:
+                draw_bs_icon(cv, "check-circle-fill", C["accent"], size=scaled(18))
+            else:
+                box = scaled(16)
+                pad = (sz - box) // 2
+                img = _make_round_rect_img(
+                    box, box, scaled(5), C["panel2"], C.get("border_hi", C["border"]),
+                    card_bg, master=cv,
+                )
+                if img is not None:
+                    cv._chk_img = img
+                    cv.create_image(sz / 2.0, sz / 2.0, image=img, anchor="center")
+                else:
+                    cv.create_rectangle(pad, pad, sz - pad, sz - pad,
+                                        outline=C.get("border_hi", C["border"]), fill=C["panel2"])
 
-        rebuild()
-        search_var.trace_add("write", lambda *_: rebuild(search_var.get()))
+        def _style_row(ri: dict):
+            checked = ri["var"].get()
+            hovered = ri["hovered"]
+            if checked:
+                bg_c = _blend_hex(C["panel"], C["accent"], 0.14 if THEME == "dark" else 0.09)
+                brd_c = C["accent"]
+            elif hovered:
+                bg_c = C["panel2"]
+                brd_c = C.get("border_hi", C["accent"])
+            else:
+                bg_c = C["panel"]
+                brd_c = C["border"]
+            ri["card"].configure(bg=bg_c, highlightbackground=brd_c)
+            for w in ri["bg_widgets"]:
+                w.configure(bg=bg_c)
+            _draw_checkbox(ri["chk_cv"], checked, bg_c)
+
+        def _update_selection_ui():
+            n_sel = sum(1 for v in check_vars.values() if v.get())
+            if n_sel:
+                sel_badge.configure(
+                    text=f"{n_sel} distro{'s' if n_sel != 1 else ''} selected",
+                    bg=C["accent_soft"], fg=C["accent"], border=C["accent"],
+                )
+                add_btn.configure(
+                    text=f"Add {n_sel} Distro{'s' if n_sel != 1 else ''}",
+                    state="normal",
+                )
+            else:
+                sel_badge.configure(
+                    text="0 selected",
+                    bg=C["panel2"], fg=C["muted"], border=C["border"],
+                )
+                add_btn.configure(text="Add Selected", state="disabled")
+
+        def _toggle_row(ri: dict):
+            ri["var"].set(not ri["var"].get())
+            _style_row(ri)
+            _update_selection_ui()
+
+        for d in downloadable:
+            name = d["name"]
+            cat_id = d.get("cat", "Linux-ISOs")
+            cat_label = CATEGORIES.get(cat_id, {}).get("label", cat_id)
+            cat_c = CAT_COLORS.get(cat_id, C["accent"])
+            cat_fg = cat_c if THEME == "dark" else _blend_hex(cat_c, "#0f172a", 0.45)
+            cat_pill_bg = _blend_hex(C["panel2"], cat_c, 0.16 if THEME == "dark" else 0.12)
+
+            src_entry = ISO_SOURCES.get(name)
+            src_label = self._autodl_source_badge(src_entry)
+            persist_type = d.get("persist", "NULL")
+            has_persist = bool(persist_type and persist_type != "NULL") and cat_id != "Windows-On-VHD"
+            desc_raw = (d.get("description") or "").strip()
+            if len(desc_raw) > 130:
+                desc_raw = desc_raw[:127].rstrip() + "…"
+
+            var = check_vars.setdefault(name, tk.BooleanVar(value=False))
+
+            card = tk.Frame(inner, bg=C["panel"], highlightthickness=1,
+                            highlightbackground=C["border"], cursor="hand2")
+            stripe = tk.Frame(card, bg=cat_c, width=scaled(4))
+            stripe.pack(side="left", fill="y")
+
+            body = tk.Frame(card, bg=C["panel"], cursor="hand2")
+            body.pack(side="left", fill="both", expand=True, padx=scaled(10), pady=scaled(8))
+
+            chk_cv = tk.Canvas(body, width=scaled(20), height=scaled(20),
+                               bg=C["panel"], highlightthickness=0, bd=0, cursor="hand2")
+            chk_cv.pack(side="left", padx=(0, scaled(10)))
+
+            text_col = tk.Frame(body, bg=C["panel"], cursor="hand2")
+            text_col.pack(side="left", fill="both", expand=True)
+
+            top_row = tk.Frame(text_col, bg=C["panel"], cursor="hand2")
+            top_row.pack(fill="x")
+            name_lbl = tk.Label(top_row, text=name, bg=C["panel"], fg=C["text"],
+                                font=UF(10, "bold"), anchor="w", cursor="hand2")
+            name_lbl.pack(side="left")
+
+            pills_row = tk.Frame(top_row, bg=C["panel"], cursor="hand2")
+            pills_row.pack(side="right")
+
+            tk.Label(
+                pills_row, text=cat_label, bg=cat_pill_bg, fg=cat_fg,
+                font=UF(7, "bold"), padx=scaled(6), pady=scaled(1),
+            ).pack(side="left", padx=(scaled(4), 0))
+
+            if has_persist:
+                p_bg = C["success_soft"]
+                p_fg = C["success"]
+                tk.Label(
+                    pills_row, text="Persistence", bg=p_bg, fg=p_fg,
+                    font=UF(7, "bold"), padx=scaled(6), pady=scaled(1),
+                ).pack(side="left", padx=(scaled(4), 0))
+
+            tk.Label(
+                pills_row, text=src_label, bg=C["panel2"], fg=C["muted"],
+                font=UF(7), padx=scaled(6), pady=scaled(1),
+            ).pack(side="left", padx=(scaled(4), 0))
+
+            bg_widgets = [body, text_col, top_row, name_lbl, pills_row]
+            if desc_raw:
+                desc_lbl = tk.Label(
+                    text_col, text=desc_raw, bg=C["panel"], fg=C["muted"],
+                    font=UF(8), anchor="w", justify="left", wraplength=scaled(520), cursor="hand2",
+                )
+                desc_lbl.pack(fill="x", pady=(scaled(2), 0))
+                desc_labels.append(desc_lbl)
+                bg_widgets.append(desc_lbl)
+
+            ri = {
+                "distro": d,
+                "name": name,
+                "cat": cat_id,
+                "search_blob": f"{name} {cat_label} {src_label} {desc_raw}".lower(),
+                "var": var,
+                "hovered": False,
+                "card": card,
+                "chk_cv": chk_cv,
+                "bg_widgets": bg_widgets,
+                "visible": False,
+            }
+            _style_row(ri)
+
+            def _bind_recursive(widget, info=ri):
+                widget.bind("<Button-1>", lambda _e, r=info: _toggle_row(r))
+
+            for w in [card, stripe, body, chk_cv, text_col, top_row, name_lbl, pills_row] + (
+                [desc_lbl] if desc_raw else []
+            ):
+                _bind_recursive(w)
+
+            def _on_enter(_e, r=ri):
+                if not r["hovered"]:
+                    r["hovered"] = True
+                    _style_row(r)
+
+            def _on_leave(_e, r=ri):
+                if _pointer_inside(r["card"]):
+                    return
+                if r["hovered"]:
+                    r["hovered"] = False
+                    _style_row(r)
+
+            card.bind("<Enter>", _on_enter)
+            card.bind("<Leave>", _on_leave)
+            row_items.append(ri)
+
+        empty_msg = (
+            "All downloadable distros are already queued or installed on this drive."
+            if not downloadable else
+            "No distros match your current search or category filter."
+        )
+        empty_lbl = tk.Label(inner, text=empty_msg, bg=C["bg"], fg=C["muted"],
+                             font=UF(9), pady=scaled(28))
+
+        def _apply_filter(*_a):
+            q_raw = search_var.get()
+            if q_raw and q_raw != placeholder:
+                search_entry.configure(fg=C["text"])
+                if not search_clear.winfo_manager():
+                    search_clear.pack(side="right")
+            else:
+                search_clear.pack_forget()
+
+            ft = _query_text()
+            sel_cat = active_cat["id"]
+            shown = 0
+            for ri in row_items:
+                ok = (sel_cat == "all" or ri["cat"] == sel_cat) and (not ft or ft in ri["search_blob"])
+                if ok:
+                    if not ri["visible"]:
+                        ri["card"].pack(fill="x", padx=scaled(2), pady=scaled(3))
+                        ri["visible"] = True
+                    shown += 1
+                else:
+                    if ri["visible"]:
+                        ri["card"].pack_forget()
+                        ri["visible"] = False
+
+            if shown == 0:
+                if not empty_lbl.winfo_manager():
+                    empty_lbl.pack(fill="x")
+            else:
+                empty_lbl.pack_forget()
+
+            showing_lbl.configure(
+                text=f"Showing {shown} of {len(downloadable)} downloadable distros"
+                if downloadable else "No additional distros to add"
+            )
+            avail_badge.configure(
+                text=f"{shown} shown" if (ft or sel_cat != "all") else f"{len(downloadable)} available"
+            )
+            canvas.yview_moveto(0)
+            schedule_scroll()
+
+        def _select_cat(cid: str):
+            active_cat["id"] = cid
+            for k, chp in chip_widgets.items():
+                chp.set_active(k == cid)
+            _apply_filter()
+
+        def _select_visible():
+            for ri in row_items:
+                if ri["visible"] and not ri["var"].get():
+                    ri["var"].set(True)
+                    _style_row(ri)
+            _update_selection_ui()
+
+        def _clear_selection():
+            for ri in row_items:
+                if ri["var"].get():
+                    ri["var"].set(False)
+                    _style_row(ri)
+            _update_selection_ui()
+
+        styled_button(toolbar, "Clear", _clear_selection, small=True, outline=True).pack(side="right")
+        styled_button(toolbar, "Select Visible", _select_visible, small=True, outline=True).pack(
+            side="right", padx=(0, scaled(6)),
+        )
+
+        search_var.trace_add("write", _apply_filter)
+        _apply_filter()
+        _update_selection_ui()
 
         def add_selected():
             chosen = [d for d in downloadable if check_vars.get(d["name"], tk.BooleanVar()).get()]
+            if not chosen:
+                return
             for d in chosen:
                 self._add_autodl_row(d)
                 self._autodl_log(self._autodl_queue[-1], "Queued - press Start to begin downloading.")
             win.destroy()
             self._autodl_update_summary()
 
-        pick_bottom = tk.Frame(win, bg=C["bg"])
-        pick_bottom.pack(fill="x", padx=14, pady=12)
-        styled_button(pick_bottom, "Add Selected", add_selected, accent=True).pack(side="right")
-        styled_button(pick_bottom, "Cancel", win.destroy).pack(side="right", padx=(0, 8))
+        def _on_escape(_e=None):
+            if _query_text():
+                search_var.set("")
+                return
+            win.destroy()
+
+        win.bind("<Escape>", _on_escape)
+        win.bind("<Control-f>", lambda _e: (search_entry.focus_set(), search_entry.select_range(0, END)))
+        win.bind("<Return>", lambda _e: add_selected() if sum(1 for v in check_vars.values() if v.get()) else None)
+        win.protocol("WM_DELETE_WINDOW", win.destroy)
+
+        try:
+            win.update_idletasks()
+            _reflow_chips()
+            rx, ry = self.winfo_rootx(), self.winfo_rooty()
+            rw = self.winfo_width() or scaled(960)
+            rh = self.winfo_height() or scaled(720)
+            ww, wh = win.winfo_width(), win.winfo_height()
+            x = max(20, rx + (rw - ww) // 2)
+            y = max(20, ry + (rh - wh) // 2)
+            win.geometry(f"+{x}+{y}")
+        except Exception:
+            ignored()
+
+        search_entry.focus_set()
 
     def _add_autodl_row(self, distro: dict, resume_note: Optional[str] = None):
         category     = distro.get("cat", "Linux-ISOs")

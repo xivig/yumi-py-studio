@@ -164,13 +164,16 @@ if defined ICON_FLAG (
     echo WARNING: yumi.ico not found - exe will use the generic Windows icon.
 )
 
+call :detect_runtime_dlls
+echo Runtime DLL policy: !RUNTIME_DLL_FLAG!
+
 %PY_CMD% -m nuitka ^
     --onefile ^
     --lto=no ^
     --enable-plugin=tk-inter ^
     --windows-console-mode=disable ^
     --windows-uac-admin ^
-    --include-windows-runtime-dlls=no ^
+    !RUNTIME_DLL_FLAG! ^
     --windows-product-name="YUMI" ^
     --windows-company-name="YUMI Project" ^
     --windows-product-version="1.0.0.0" ^
@@ -203,3 +206,20 @@ if exist "%OUTPUT_PATH%" (
 )
 if not defined YUMI_NO_PAUSE pause
 endlocal
+exit /b 0
+
+:detect_runtime_dlls
+set "RUNTIME_DLL_FLAG=--include-windows-runtime-dlls=no"
+if /i "%YUMI_INCLUDE_RUNTIME_DLLS%"=="no" exit /b 0
+if /i "%YUMI_INCLUDE_RUNTIME_DLLS%"=="yes" (
+    set "RUNTIME_DLL_FLAG=--include-windows-runtime-dlls=yes"
+    exit /b 0
+)
+set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+if not exist "%VSWHERE%" exit /b 0
+for /f "usebackq delims=" %%P in (`"%VSWHERE%" -latest -property installationPath -products * -prerelease 2^>nul`) do (
+    for /f "delims=" %%D in ('dir /b /s "%%~P\VC\Redist\MSVC\vcruntime140.dll" 2^>nul') do (
+        set "RUNTIME_DLL_FLAG=--include-windows-runtime-dlls=yes"
+    )
+)
+exit /b 0

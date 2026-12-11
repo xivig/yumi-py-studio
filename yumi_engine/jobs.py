@@ -980,6 +980,42 @@ umount "$PTMP"; rmdir "$PTMP"
     q.put({"type": "done", "rc": 0})
 
 
+def _extract_boot_image_from_zip(zip_path: Path, dest_dir: Path, force_replace: bool = False) -> Optional[Path]:
+    """If ``zip_path`` contains a bootable ``.iso`` or ``.img``, extract the
+    largest one safely into ``dest_dir`` and return its path (or ``None`` if
+    the archive has no bootable image)."""
+    if not zipfile.is_zipfile(zip_path):
+        return None
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        candidates = []
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                continue  # skip symlinks
+            parts = Path(info.filename).parts
+            if not parts or Path(info.filename).is_absolute() or ".." in parts:
+                raise RuntimeError(f"Unsafe archive entry path: {info.filename}")
+            leaf = Path(info.filename).name
+            if leaf.lower().endswith((".iso", ".img")):
+                candidates.append((info.file_size, info, leaf))
+        if not candidates:
+            return None
+        _, best_info, out_name = max(candidates, key=lambda item: item[0])
+        out_path = dest_dir / out_name
+        if out_path.exists() and not force_replace:
+            raise RuntimeError(f"{out_name} already exists on the drive. Remove it first!")
+        tmp_out = out_path.with_name(out_path.name + ".part")
+        try:
+            with zf.open(best_info, "r") as src, open(tmp_out, "wb") as dst:
+                shutil.copyfileobj(src, dst, length=1024 * 1024)
+            tmp_out.replace(out_path)
+        except Exception:
+            tmp_out.unlink(missing_ok=True)
+            raise
+        return out_path
+
+
 def run_download_iso(body: dict, q: queue.Queue):
     """
     Resolve a distro's configured source (plus any fallback mirrors), validate
@@ -1131,6 +1167,14 @@ def run_download_iso(body: dict, q: queue.Queue):
             log(f"SHA-256 verified for {iso_name}: {verified_digest}", "success")
         tmp_iso.replace(dest_iso)
         log(f"Downloaded {iso_name} -> {dest_iso}", "success")
+
+        if dest_iso.suffix.lower() == ".zip":
+            extracted = _extract_boot_image_from_zip(dest_iso, dest_dir, force_replace=bool(body.get("forceReplace")))
+            if extracted is not None:
+                dest_iso.unlink(missing_ok=True)
+                dest_iso = extracted
+                iso_name = extracted.name
+                log(f"Extracted boot image {iso_name} -> {dest_iso}", "success")
 
         body["isoName"] = iso_name
         with _ENTRY_LOCK:

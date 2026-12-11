@@ -45,7 +45,7 @@ from yumi.config.paths import (  # noqa: F401
 )
 
 # Kept literal here so build scripts scanning APP_VERSION directly continue working.
-APP_VERSION = "1.1.19"
+APP_VERSION = "1.1.20"
 
 from yumi.ui.widgets import *  # noqa: F401,F403
 from yumi.ui.dialogs import *  # noqa: F401,F403

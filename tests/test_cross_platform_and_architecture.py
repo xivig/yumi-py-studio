@@ -479,6 +479,79 @@ class TestRefactoredArchitectureAndHeadlessTkSmoke(unittest.TestCase):
         finally:
             app.destroy()
 
+    def test_autodl_picker_elite_ui_filters_and_adds_distros(self):
+        import tkinter as tk
+
+        try:
+            app = yumi_gui.YumiApp()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk display unavailable: {exc}")
+        app.withdraw()
+        try:
+            app.selected_drive = {"device": "Z:", "path": "Z:\\", "prepared": True, "vol_id": None}
+            with mock.patch.object(app, "_autodl_installed_distro_names", return_value=set()):
+                app._open_autodl_picker()
+            app.update_idletasks()
+            app.update()
+
+            pickers = [w for w in app.winfo_children() if isinstance(w, tk.Toplevel) and "Add Distros" in w.title()]
+            self.assertEqual(len(pickers), 1)
+            picker = pickers[0]
+
+            # Verify zero clipped rounded buttons inside the Elite picker
+            clipped = []
+
+            def _scan_clipped(root_w):
+                if isinstance(root_w, tk.Button) and root_w.winfo_ismapped():
+                    if root_w.winfo_width() < root_w.winfo_reqwidth() - 2 or root_w.winfo_height() < root_w.winfo_reqheight() - 2:
+                        clipped.append((root_w.cget("text"), root_w.winfo_width(), root_w.winfo_reqwidth()))
+                for ch in root_w.winfo_children():
+                    _scan_clipped(ch)
+
+            _scan_clipped(picker)
+            self.assertEqual(clipped, [], f"Clipped buttons in autodl picker: {clipped}")
+
+            # Find search Entry and verify filtering works
+            entries = []
+            buttons = []
+
+            def _walk(w):
+                if isinstance(w, tk.Entry):
+                    entries.append(w)
+                elif isinstance(w, tk.Button):
+                    buttons.append(w)
+                for ch in w.winfo_children():
+                    _walk(ch)
+
+            _walk(picker)
+            self.assertEqual(len(entries), 1)
+            search_ent = entries[0]
+            search_ent.delete(0, tk.END)
+            search_ent.insert(0, "Linux Mint")
+            picker.update_idletasks()
+            picker.update()
+
+            btn_by_text = {b.cget("text"): b for b in buttons}
+            self.assertIn("Select Visible", btn_by_text)
+            btn_by_text["Select Visible"].invoke()
+            picker.update_idletasks()
+            picker.update()
+
+            # Should have selected Linux Mint & Linux Mint Debian (2 visible matches)
+            add_btns = [b for b in buttons if b.cget("text").startswith("Add ")]
+            self.assertTrue(add_btns)
+            self.assertEqual(str(add_btns[0].cget("state")), "normal")
+            add_btns[0].invoke()
+            app.update_idletasks()
+            app.update()
+
+            queued_names = {it["name"] for it in app._autodl_queue}
+            self.assertIn("Linux Mint", queued_names)
+            self.assertIn("Linux Mint Debian", queued_names)
+            self.assertFalse(picker.winfo_exists())
+        finally:
+            app.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()
