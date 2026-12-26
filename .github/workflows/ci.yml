@@ -39,6 +39,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
         python-version: ["3.9", "3.10", "3.11", "3.12"]
+        exclude:
+          # ubuntu-latest (26.04) no longer ships prebuilt EOL Python 3.9 binaries;
+          # Python 3.9 stays covered by windows-latest and Linux stays covered by 3.10-3.12.
+          - os: ubuntu-latest
+            python-version: "3.9"
 
     runs-on: ${{ matrix.os }}
     env:
