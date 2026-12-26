@@ -266,7 +266,7 @@ echo "Step 4: Upgrading toolchain dependencies inside the clean workspace..."
 # Customize Ventoy Boot Menu). It's imported in a guarded try/except in
 # yumi_gui.py so a build missing it still runs - the picker just disables
 # itself - but ship it so the feature actually works in packaged builds.
-uv pip install "setuptools<82.0.0" pyinstaller==5.13.2 tkinterdnd2 certifi pillow
+uv pip install "setuptools<82.0.0" pyinstaller==5.13.2 "tkinterdnd2>=0.3.0" "certifi>=2024.0" "Pillow>=10.0,<12.0" "zstandard>=0.22,<1.0"
 # --no-deps matters here: plain "pip/uv install websockify" also pulls in
 # numpy, cryptography, redis, requests, cffi, etc. as declared dependencies,
 # even though yumi_lan_share.py never uses any of them (numpy speeds up an
@@ -278,10 +278,10 @@ uv pip install "setuptools<82.0.0" pyinstaller==5.13.2 tkinterdnd2 certifi pillo
 # websocket.py, and PyInstaller's static analysis can't know that import
 # will fail at runtime, so it may bundle numpy anyway even with --no-deps
 # here keeping it out of the venv).
-uv pip install --no-deps websockify
+uv pip install --no-deps "websockify>=0.11,<1.0"
 # segno: pure-Python QR code generator (BSD, no dependencies) for the LAN Share
 # "Phone access" QR codes. --no-deps for the same reason as websockify above.
-uv pip install --no-deps segno
+uv pip install --no-deps "segno>=1.6,<2.0"
 
 # Pre-compute data flags as individual array elements for safe PyInstaller flag mapping
 # NOTE: PortableEMU/qemu-linux (the bundled QEMU test-boot feature) is

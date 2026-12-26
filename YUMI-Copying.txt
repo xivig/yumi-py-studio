@@ -22,10 +22,11 @@ Base source code is made available from the official YUMI project page:
 https://yumiusb.com/yumi_py/
 
 NOTICE OF MODIFICATION (GPLv2 Section 2a):
-This modified edition (v1.1.17) was forked from official YUMI Py 1.1.16
-and modified on 2026-12-09/2026-12-10 with UI refactoring (yumi/ modularization
-and Studio Dashboard UI), LAN Share authentication/rate-limiting, download and
-release integrity hardening, drive-identity/audit safety enhancements, and
+This modified edition (v1.1.21) was forked from official YUMI Py 1.1.16
+and modified through 2026-12-26 with UI refactoring (yumi/ modularization
+and Studio Dashboard UI), LAN Share authentication/TLS/Origin/log-redaction
+hardening, shell/diskpart/raw-write safety fixes, download/update/archive
+integrity verification, drive-identity/audit safety enhancements, and
 automated unit tests (see CHANGELOG.md). All modifications remain covered
 under the GNU General Public License v2.
 

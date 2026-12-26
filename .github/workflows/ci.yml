@@ -38,7 +38,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.9", "3.10", "3.11", "3.12"]
 
     runs-on: ${{ matrix.os }}
     env:
@@ -127,6 +127,7 @@ jobs:
           $size = (Get-Item $exe).Length
           if ($size -lt 10485760) { throw "Built exe unexpectedly small: $size bytes" }
           Write-Host "Built $exe ($size bytes)"
+          python -m pip list --format=json | Out-File -Encoding utf8 dist/sbom-windows-python.json
           python scripts/release_audit.py --write-checksums dist --verify-checksums dist
           Move-Item -Force dist/SHA256SUMS.txt dist/SHA256SUMS-windows.txt
 
@@ -136,6 +137,7 @@ jobs:
           name: yumi-windows-exe
           path: |
             dist/yumi_py-*.exe
+            dist/sbom-windows-python.json
             dist/SHA256SUMS-windows.txt
           if-no-files-found: error
           retention-days: 30
@@ -181,6 +183,7 @@ jobs:
           SIZE="$(stat -c%s "$BIN")"
           echo "Built $BIN ($SIZE bytes)"
           test "$SIZE" -ge 10485760
+          python3 -m pip list --format=json > dist/sbom-linux-python.json
           python3 scripts/release_audit.py --write-checksums dist --verify-checksums dist
           mv dist/SHA256SUMS.txt dist/SHA256SUMS-linux.txt
 
@@ -190,6 +193,7 @@ jobs:
           name: yumi-linux-bin
           path: |
             dist/yumi_py-*
+            dist/sbom-linux-python.json
             dist/SHA256SUMS-linux.txt
           if-no-files-found: error
           retention-days: 30

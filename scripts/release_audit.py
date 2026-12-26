@@ -29,6 +29,8 @@ REQUIRED_NOTICE_TOKENS = (
     "novnc",
     "qemu",
     "ventoy",
+    "wimlib",
+    "cygwin",
 )
 
 

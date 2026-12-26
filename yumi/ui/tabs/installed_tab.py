@@ -508,7 +508,7 @@ class InstalledTabMixin:
                         "PortableEMU-qemu-windows.zip.\n\n"
                         "If you continue, YUMI Py will still enforce strict ZIP validation "
                         "(blocking path traversal, scripts, and unexpected executables), "
-                        "download size limits, Authenticode checks, and atomic installation.\n\n"
+                        "download size limits, Authenticode checks when signed, and atomic installation.\n\n"
                         "Download PortableEMU without a SHA-256 checksum?",
                         icon="warning",
                     ):

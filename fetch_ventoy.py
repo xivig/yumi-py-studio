@@ -34,6 +34,8 @@ import posixpath
 import re
 import sys
 import tarfile
+import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -42,6 +44,7 @@ RELEASES = "https://github.com/ventoy/Ventoy/releases"
 API_LATEST = "https://api.github.com/repos/ventoy/Ventoy/releases/latest"
 UA = {"User-Agent": "yumi-py-build/1.0"}
 MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
+MAX_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024
 
 
 class ChecksumError(RuntimeError):
@@ -54,8 +57,25 @@ def vkey(name):
     return tuple(int(x) for x in m.group(1).split(".")) if m else ()
 
 
+class _SafeVentoyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject redirects that downgrade HTTPS to HTTP or switch to non-HTTP(S) schemes."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old_scheme = (urllib.parse.urlparse(req.full_url).scheme or "").lower()
+        new_scheme = (urllib.parse.urlparse(newurl).scheme or "").lower()
+        if new_scheme not in ("http", "https"):
+            raise urllib.error.HTTPError(req.full_url, code, f"Blocked disallowed redirect scheme: {new_scheme!r}", headers, fp)
+        if old_scheme == "https" and new_scheme != "https":
+            raise urllib.error.HTTPError(req.full_url, code, "Blocked insecure HTTPS-to-HTTP redirect downgrade", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def open_url(url, timeout=60):
-    return urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout)
+    req = urllib.request.Request(url, headers=UA)
+    if getattr(urllib.request.urlopen, "__module__", "") != "urllib.request":
+        return urllib.request.urlopen(req, timeout=timeout)
+    opener = urllib.request.build_opener(_SafeVentoyRedirectHandler())
+    return opener.open(req, timeout=timeout)
 
 
 def latest_tag(releases_url):
@@ -142,8 +162,8 @@ def download(url, dest, expected_sha, *, allow_unverified: bool = False,
 def _validate_archive_member_path(name: str) -> None:
     if not name or "\x00" in name:
         raise RuntimeError(f"Invalid empty or NUL archive entry name: {name!r}")
-    if "\\" in name or re.match(r"^[A-Za-z]:", name) or name.startswith("/"):
-        raise RuntimeError(f"Unsafe rooted/backslash path in Ventoy archive: {name!r}")
+    if "\\" in name or ":" in name or name.startswith("/"):
+        raise RuntimeError(f"Unsafe rooted/ADS/backslash path in Ventoy archive: {name!r}")
     norm = posixpath.normpath(name.rstrip("/"))
     if ".." in PurePosixPath(norm).parts or ".." in PurePosixPath(name).parts:
         raise RuntimeError(f"Path traversal member in Ventoy archive: {name!r}")
@@ -153,23 +173,37 @@ def sanity_check(path, kind):
     """Structural and member-safety check that this is really Ventoy's archive."""
     if kind == "linux":
         names = []
+        total_bytes = 0
         with tarfile.open(path, "r:gz") as tf:
             for member in tf.getmembers():
                 clean = member.name.replace("./", "", 1) if member.name.startswith("./") else member.name
                 _validate_archive_member_path(clean)
+                if member.isdev() or member.ischr() or member.isblk() or member.isfifo():
+                    raise RuntimeError(f"Unsafe special device/FIFO entry in Ventoy archive: {member.name!r}")
                 if member.issym() or member.islnk():
                     link = member.linkname or ""
                     if link.startswith("/") or ".." in PurePosixPath(link).parts:
                         raise RuntimeError(f"Unsafe link target in Ventoy archive: {member.name!r} -> {link!r}")
+                total_bytes += max(0, int(getattr(member, "size", 0) or 0))
+                if total_bytes > MAX_UNCOMPRESSED_BYTES:
+                    raise RuntimeError("Ventoy Linux archive uncompressed size exceeds safety limit")
                 names.append(clean)
         if not any(re.match(r"ventoy-[\d.]+/Ventoy2Disk\.sh$", n) for n in names):
             raise RuntimeError(f"{path.name} doesn't look like an official Ventoy Linux tarball")
     else:
+        import stat as _stat
+        total_bytes = 0
         with zipfile.ZipFile(path) as zf:
             if zf.testzip() is not None:
                 raise RuntimeError(f"{path.name} is corrupt")
             for info in zf.infolist():
                 _validate_archive_member_path(info.filename)
+                mode = (info.external_attr >> 16) & 0o170000
+                if _stat.S_ISLNK(mode):
+                    raise RuntimeError(f"Unsafe symlink entry in Ventoy Windows archive: {info.filename!r}")
+                total_bytes += max(0, int(info.file_size))
+                if total_bytes > MAX_UNCOMPRESSED_BYTES:
+                    raise RuntimeError("Ventoy Windows archive uncompressed size exceeds safety limit")
             if not any(n.lower().endswith("ventoy2disk.exe") for n in zf.namelist()):
                 raise RuntimeError(f"{path.name} doesn't look like an official Ventoy Windows zip")
 

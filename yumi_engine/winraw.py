@@ -52,6 +52,11 @@ if IS_WINDOWS:
     _kernel32.DeviceIoControl.restype = wintypes.BOOL
     _kernel32.FlushFileBuffers.argtypes = [wintypes.HANDLE]
     _kernel32.FlushFileBuffers.restype = wintypes.BOOL
+    _kernel32.SetFilePointerEx.argtypes = [
+        wintypes.HANDLE, ctypes.c_longlong,
+        ctypes.POINTER(ctypes.c_longlong), wintypes.DWORD,
+    ]
+    _kernel32.SetFilePointerEx.restype = wintypes.BOOL
     _INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 else:
     _kernel32 = None
@@ -130,11 +135,6 @@ class _Win32RawHandle:
 
     def seek(self, pos: int) -> None:
         """Absolute seek (SetFilePointerEx). Raw devices need sector-aligned positions."""
-        if not getattr(_kernel32.SetFilePointerEx, "_yumi_typed", False):
-            _kernel32.SetFilePointerEx.argtypes = [wintypes.HANDLE, ctypes.c_longlong,
-                                                   ctypes.POINTER(ctypes.c_longlong), wintypes.DWORD]
-            _kernel32.SetFilePointerEx.restype = wintypes.BOOL
-            _kernel32.SetFilePointerEx._yumi_typed = True
         if not _kernel32.SetFilePointerEx(self._handle, int(pos), None, 0):
             err = ctypes.get_last_error()
             raise OSError(err, f"SetFilePointerEx failed: {ctypes.FormatError(err)}")

@@ -256,13 +256,30 @@ class LanShareTabMixin:
                               and self._lanshare_localhost_var.get())
         wants_tls = bool(getattr(self, "_lanshare_tls_var", None) and self._lanshare_tls_var.get())
         cert_pair = None
+        effective_tls = False
         if wants_tls:
             hosts = ["127.0.0.1", "localhost"]
             if not localhost_only:
                 hosts.append(lan._lan_ip())
             cert_pair = lan.ensure_local_tls_cert(lan.components_dir(base_dir) / "tls", hosts)
             if cert_pair is None:
-                self._lanshare_log("HTTPS self-signed certificate unavailable (OpenSSL not found) - starting HTTP with local cookie auth.")
+                # Never silently downgrade from HTTPS to plaintext HTTP on a LAN.
+                if not messagebox.askyesno(
+                    "HTTPS Unavailable — Insecure HTTP Warning",
+                    "Encrypt (HTTPS) is enabled, but OpenSSL could not be found to "
+                    "generate a local TLS certificate.\n\n"
+                    "Starting without HTTPS exposes session cookies, launcher traffic, "
+                    "and browser console data on your local network in plaintext.\n\n"
+                    "Do you want to continue in INSECURE HTTP mode anyway? "
+                    "(Choose No to cancel and install OpenSSL or bind to 127.0.0.1.)",
+                    icon="warning",
+                ):
+                    self._lanshare_log("LAN Share cancelled: HTTPS requested but OpenSSL is unavailable.")
+                    return
+                self._lanshare_log("WARNING: User explicitly opted into INSECURE plaintext HTTP mode (OpenSSL unavailable).")
+                effective_tls = False
+            else:
+                effective_tls = True
         self._lan_server = lan.LanShareServer(
             drive=drive_path,
             drive_guard=lambda: check_volume(_lan_vol, drive_path),
@@ -282,7 +299,7 @@ class LanShareTabMixin:
             log=self._lanshare_log,
             resolve_accel=_resolve_accel,
             localhost_only=localhost_only,
-            use_tls=bool(cert_pair),
+            use_tls=effective_tls,
             tls_certfile=cert_pair[0] if cert_pair else None,
             tls_keyfile=cert_pair[1] if cert_pair else None,
         )

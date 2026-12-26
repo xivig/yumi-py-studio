@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -34,7 +35,39 @@ _ALLOWED_UPDATE_HOSTS = {
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
     "github-releases.githubusercontent.com",
+    "yumiusb.com",
 }
+
+
+class _SafeUpdateRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block redirect downgrades and redirects to unallowlisted hosts."""
+
+    def __init__(self, allow_loopback_http: bool = False):
+        self.allow_loopback_http = bool(allow_loopback_http)
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not is_allowed_update_url(newurl, allow_loopback_http=self.allow_loopback_http):
+            raise urllib.error.HTTPError(
+                req.full_url, code, f"Blocked redirect to untrusted update URL: {newurl}", headers, fp
+            )
+        old_scheme = (urllib.parse.urlparse(req.full_url).scheme or "").lower()
+        new_scheme = (urllib.parse.urlparse(newurl).scheme or "").lower()
+        if old_scheme == "https" and new_scheme != "https":
+            raise urllib.error.HTTPError(
+                req.full_url, code, "Blocked insecure HTTPS-to-HTTP redirect downgrade", headers, fp
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_update_url(req, timeout: int, ctx, allow_loopback_http: bool = False):
+    handlers = [_SafeUpdateRedirectHandler(allow_loopback_http=allow_loopback_http)]
+    host = (urllib.parse.urlparse(req.full_url).hostname or "").lower()
+    if host in ("127.0.0.1", "localhost", "::1"):
+        # Never route loopback requests (e.g. local test servers) through HTTP_PROXY.
+        handlers.append(urllib.request.ProxyHandler({}))
+    if ctx is not None:
+        handlers.append(urllib.request.HTTPSHandler(context=ctx))
+    return urllib.request.build_opener(*handlers).open(req, timeout=timeout)
 
 
 def parse_version(v: str) -> tuple:
@@ -67,7 +100,9 @@ def is_allowed_update_url(url: str, allow_loopback_http: bool = False) -> bool:
         return False
     host = (parsed.hostname or "").lower()
     if parsed.scheme == "https":
-        return host in _ALLOWED_UPDATE_HOSTS or (allow_loopback_http and host in ("127.0.0.1", "localhost"))
+        if host in _ALLOWED_UPDATE_HOSTS or host.endswith(".yumiusb.com"):
+            return True
+        return allow_loopback_http and host in ("127.0.0.1", "localhost")
     if allow_loopback_http and parsed.scheme == "http" and host in ("127.0.0.1", "localhost"):
         return True
     return False
@@ -130,7 +165,7 @@ def fetch_latest_release(
 ) -> Optional[Dict[str, object]]:
     """Query *check_url* (GitHub Releases API JSON or plain-text fallback) for latest release info."""
     try:
-        if not is_allowed_update_url(check_url, allow_loopback_http=allow_loopback_http) and "yumiusb.com" not in check_url:
+        if not is_allowed_update_url(check_url, allow_loopback_http=allow_loopback_http):
             return None
         req = urllib.request.Request(
             check_url,
@@ -140,7 +175,7 @@ def fetch_latest_release(
             },
         )
         ctx = _https_context()
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        with _open_update_url(req, timeout=timeout, ctx=ctx, allow_loopback_http=allow_loopback_http) as resp:
             raw = resp.read(MAX_CHECKSUM_BYTES + 1)
         if len(raw) > MAX_CHECKSUM_BYTES:
             return None
@@ -232,7 +267,7 @@ def download_verified_update(
         if not is_allowed_update_url(checksum_url, allow_loopback_http=allow_loopback_http):
             raise RuntimeError(f"Blocked untrusted checksum URL: {checksum_url}")
         req_sum = urllib.request.Request(checksum_url, headers={"User-Agent": f"YUMI-Py-Studio/{APP_VERSION}"})
-        with urllib.request.urlopen(req_sum, timeout=15, context=ctx) as rsum:
+        with _open_update_url(req_sum, timeout=15, ctx=ctx, allow_loopback_http=allow_loopback_http) as rsum:
             raw_sum = rsum.read(MAX_CHECKSUM_BYTES + 1)
         if len(raw_sum) > MAX_CHECKSUM_BYTES:
             raise RuntimeError("SHA256SUMS.txt exceeds safety size limit.")
@@ -250,7 +285,7 @@ def download_verified_update(
     hasher = hashlib.sha256()
     received = 0
     try:
-        with urllib.request.urlopen(req_bin, timeout=60, context=ctx) as resp:
+        with _open_update_url(req_bin, timeout=60, ctx=ctx, allow_loopback_http=allow_loopback_http) as resp:
             cl_raw = resp.headers.get("Content-Length") or "0"
             try:
                 total = int(cl_raw)
@@ -272,7 +307,7 @@ def download_verified_update(
                         progress_cb(received, max(total, received))
 
         actual_sha256 = hasher.hexdigest().lower()
-        if expected_sha256 and actual_sha256 != expected_sha256:
+        if expected_sha256 and not hmac.compare_digest(actual_sha256, expected_sha256):
             raise RuntimeError(
                 f"SHA-256 verification failed for {asset_name} "
                 f"(expected {expected_sha256[:12]}..., got {actual_sha256[:12]}...)."
@@ -342,10 +377,7 @@ def apply_downloaded_update(
     if pkg_exe.exists():
         shutil.copy2(pkg_exe, backup)
     os.replace(staged_same_fs, pkg_exe)
-    try:
-        backup.unlink(missing_ok=True)
-    except Exception:
-        pass
+    # Retain backup until caller/next successful start confirms the new binary is healthy.
     if relaunch:
         env = dict(os.environ)
         for k in ("LD_LIBRARY_PATH", "TCL_LIBRARY", "TK_LIBRARY", "_MEIPASS2"):

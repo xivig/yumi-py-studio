@@ -5,6 +5,7 @@ smaller modules in parallel. Code is unchanged; yumi_gui re-exports every
 name, so yumi_gui.<name> still works.
 """
 import errno
+import hmac
 import struct
 import zipfile
 import zlib
@@ -637,6 +638,26 @@ def _win32_lock_and_dismount_letter(letter: str, q: queue.Queue,
     return h
 
 
+def _write_all(fdst, data: bytes) -> int:
+    """Write every byte of *data* to *fdst*, retrying short writes and failing
+    closed if the underlying handle reports 0 bytes written."""
+    total = len(data)
+    if total == 0:
+        return 0
+    view = memoryview(data)
+    sent = 0
+    while sent < total:
+        n = fdst.write(view[sent:].tobytes() if sent else data)
+        if n is None:
+            # File-like mock/wrapper returning None means all bytes accepted.
+            return total
+        n = int(n)
+        if n <= 0:
+            raise OSError(f"Short/zero write on raw destination ({sent}/{total} bytes written)")
+        sent += n
+    return sent
+
+
 def _open_and_verify_raw_disk_handle(disk_num, expected_serial: str,
                                       expected_gb: float, q: queue.Queue
                                       ) -> Tuple[Optional["_Win32RawHandle"], str]:
@@ -694,15 +715,26 @@ def _open_and_verify_raw_disk_handle(disk_num, expected_serial: str,
                 return _fail(f"Could not verify Disk {disk_num} before writing.")
             live_gb = identity.get("size_gb", 0)
 
-        if expected_serial and identity.get("serial") and identity["serial"] != expected_serial:
-            return _fail(f"Disk {disk_num}'s serial number no longer matches "
-                         f"the drive you confirmed - the disk numbering has "
-                         f"shifted. Refresh the drive list and try again.")
-        if expected_gb and live_gb and abs(live_gb - expected_gb) > max(0.5, expected_gb * 0.05):
-            return _fail(f"Disk {disk_num} is {live_gb:.1f} GB, but the "
-                         f"drive you confirmed was {expected_gb:.1f} GB - "
-                         f"the disk numbering appears to have shifted. "
-                         f"Refresh the drive list and try again.")
+        if expected_serial:
+            live_serial = (identity.get("serial") or "").strip()
+            if not live_serial:
+                return _fail(f"Disk {disk_num}'s serial number could not be read "
+                             f"back to verify it matches the confirmed drive. "
+                             f"Refresh the drive list and try again.")
+            if live_serial != expected_serial:
+                return _fail(f"Disk {disk_num}'s serial number no longer matches "
+                             f"the drive you confirmed - the disk numbering has "
+                             f"shifted. Refresh the drive list and try again.")
+        if expected_gb:
+            if not live_gb:
+                return _fail(f"Disk {disk_num}'s capacity could not be read "
+                             f"back to verify it matches the confirmed drive. "
+                             f"Refresh the drive list and try again.")
+            if abs(live_gb - expected_gb) > max(0.5, expected_gb * 0.05):
+                return _fail(f"Disk {disk_num} is {live_gb:.1f} GB, but the "
+                             f"drive you confirmed was {expected_gb:.1f} GB - "
+                             f"the disk numbering appears to have shifted. "
+                             f"Refresh the drive list and try again.")
         if used_wmi:
             q.put({"type": "log",
                    "text": f"Disk {disk_num}: verified via WMI "
@@ -1202,21 +1234,18 @@ def _raw_block_copy(src_path: str, dst_path: str, q: queue.Queue, *,
                     break
                 if kind == "err":
                     raise payload
-                fdst.write(payload)
-                copied += len(payload)
+                copied += _write_all(fdst, payload)
                 _emit_progress()
             if cancel_event is not None and cancel_event.is_set():
                 fdst.flush()
                 q.put({"type": "log", "text": f"{label_prefix} cancelled by user."})
                 return 2, copied, None
             fdst.seek(0)
-            fdst.write(first_chunk)
-            copied += len(first_chunk)
+            copied += _write_all(fdst, first_chunk)
             _emit_progress()
         elif first_chunk:
             _start_reader()
-            fdst.write(first_chunk)
-            copied += len(first_chunk)
+            copied += _write_all(fdst, first_chunk)
             _emit_progress()
             while True:
                 if cancel_event is not None and cancel_event.is_set():
@@ -1228,8 +1257,7 @@ def _raw_block_copy(src_path: str, dst_path: str, q: queue.Queue, *,
                     break
                 if kind == "err":
                     raise payload
-                fdst.write(payload)
-                copied += len(payload)
+                copied += _write_all(fdst, payload)
                 _emit_progress()
         fdst.flush()
     except Exception as exc:
@@ -1331,6 +1359,13 @@ def _verify_raw_copy(path: str, expected_hex: str, total_bytes: int,
 _BACKUP_MANIFEST_NAME = "__yumi_backup_manifest__.json"
 
 
+_WIN_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+
+
 def _safe_zip_relpath(name: str) -> Optional[str]:
     """Return normalized safe relative POSIX path from a ZIP entry, or None if unsafe."""
     if not name or "\x00" in name:
@@ -1341,6 +1376,10 @@ def _safe_zip_relpath(name: str) -> Optional[str]:
     parts = [p for p in norm.split("/") if p not in ("", ".")]
     if not parts or any(p == ".." for p in parts):
         return None
+    for p in parts:
+        stem = p.split(".", 1)[0].upper()
+        if stem in _WIN_RESERVED_NAMES:
+            return None
     return "/".join(parts)
 
 
@@ -1718,14 +1757,14 @@ def run_backup_drive(body: dict, q: queue.Queue):
             "installed on virtually every Linux distro by default) - "
             "cannot back up.", "error")
         return _finish_backup(1, "dd missing")
-    qdev = json.dumps(device)
-    qimg = json.dumps(img_path)
+    qdev = shlex.quote(str(device))
+    qimg = shlex.quote(str(img_path))
     verify_block = ""
     if verify:
         verify_block = f"""\
 echo "Verifying backup - re-reading the drive and image file and comparing ..."
-HASH_SRC=$(sha256sum {qdev} | cut -d' ' -f1)
-HASH_DST=$(sha256sum {qimg} | cut -d' ' -f1)
+HASH_SRC=$(sha256sum "$DEV" | cut -d' ' -f1)
+HASH_DST=$(sha256sum "$IMG" | cut -d' ' -f1)
 if [ "$HASH_SRC" = "$HASH_DST" ]; then
     echo "Verification passed - written data matches the source."
 else
@@ -1735,11 +1774,16 @@ fi
 """
     script = f"""\
 set -uo pipefail
-echo "Backing up {device} to {img_path} ..."
+DEV={qdev}
+IMG={qimg}
+fail() {{ echo "ERROR: $*" >&2; exit 1; }}
+echo "Backing up $DEV to $IMG ..."
 echo "This is a full raw copy of the whole drive - it can take a while for"
 echo "large drives, and the file will end up the same size as the drive"
 echo "(not just the data actually used on it)."
-dd if={qdev} of={qimg} bs=4M conv=fsync status=progress
+dd if="$DEV" of="$IMG" bs=4M conv=fsync status=progress
+DD_RC=$?
+[ "$DD_RC" -eq 0 ] || fail "dd backup failed (exit $DD_RC)."
 {verify_block}echo "Backup complete."
 """
     tracker.transition(JobPhase.EXECUTING, f"dd backup of {device} to {img_path}")
@@ -2000,17 +2044,40 @@ def _run_flash_image_linux(body: dict, q: queue.Queue):
     img_path  = body.get("imgPath", "")
     img_bytes = int(body.get("totalBytes", 0) or 0)
     verify    = bool(body.get("verify", False))
+    dry_run   = bool(body.get("dry_run", False))
+    cancel_event = body.get("cancel_event")
 
-    def fail(msg):
-        q.put({"type": "error", "text": msg})
-        q.put({"type": "done", "rc": 1})
+    tracker = JobTracker(
+        "flash_image",
+        q,
+        target=f"{img_path} -> {device}",
+        dry_run=dry_run,
+        cancel_event=cancel_event,
+    )
+
+    def fail(msg, rc_val: int = 1):
+        if rc_val == 2:
+            q.put({"type": "warn", "text": msg})
+            tracker.transition(JobPhase.CANCELLED, msg)
+        else:
+            q.put({"type": "error", "text": msg})
+            q.put({"type": "warn", "text": recovery_guidance(
+                "flash_image", "failed", details=msg,
+                irreversible_reached=tracker.irreversible_reached,
+            )})
+            tracker.transition(JobPhase.FAILED, msg)
+        q.put({"type": "done", "rc": rc_val})
+
+    tracker.transition(JobPhase.VALIDATING, "Validating source image, destination identity, and capacity")
+    if cancel_event is not None and cancel_event.is_set():
+        return fail("Cancelled before execution.", rc_val=2)
 
     if not str(device).startswith("/dev/") or not img_path:
         return fail("Missing image file or destination drive.")
     if _device_is_boot_backing(device):
         return fail(f"{device} is the drive this system is running from - refusing to touch it.")
     if _guard_job_target(body, q, device=device, erase=True) is None:
-        return
+        return fail("Target disk identity or protection check failed.")
     if not Path(img_path).is_file():
         return fail(f"Image file not found: {img_path}")
     for tool in ("dd", "lsblk", "blockdev"):
@@ -2022,6 +2089,20 @@ def _run_flash_image_linux(body: dict, q: queue.Queue):
         img_bytes = img_bytes or os.path.getsize(img_path)
     except OSError as exc:
         return fail(f"Couldn't read {img_path}: {exc}")
+
+    if dry_run:
+        plan = [
+            f"Target: {device}",
+            f"Source image: {img_path} ({img_bytes} bytes)",
+            f"Unmount partitions, wipefs -a, dd raw write (oflag=direct), verify={verify}",
+        ]
+        q.put({"type": "dry_run", "operation": "flash_image", "recoverable": False, "plan": plan})
+        for ln in plan:
+            q.put({"type": "log", "text": f"[DRY RUN] {ln}"})
+        q.put({"type": "log", "text": recovery_guidance("flash_image", "dry_run")})
+        tracker.transition(JobPhase.COMPLETED, "Dry-run validated")
+        q.put({"type": "done", "rc": 0})
+        return
 
     # One callback that follows the script's "@@PHASE" markers so the same dd
     # progress lines are labelled "Flashing" during the write and "Verifying"
@@ -2039,14 +2120,21 @@ def _run_flash_image_linux(body: dict, q: queue.Queue):
             return
         cbs.get(phase[0], cbs["write"])(line)
 
+    tracker.transition(JobPhase.PREPARING, "Preparing root flash script")
+    tracker.mark_irreversible()
+    tracker.transition(JobPhase.EXECUTING, f"Flashing {img_path} to {device}")
     rc = sudo_script(_inject_linux_guard(
         _flash_linux_script(device, img_path, img_bytes, verify),
         device, body.get("fingerprint")), q, line_cb)
     if rc == 0:
         q.put({"type": "success", "text": "Flash complete. The drive is safe to remove once "
                                           "your desktop finishes mounting it."})
+        tracker.transition(JobPhase.COMPLETED, "Flash completed")
     elif rc != 1:
         q.put({"type": "error", "text": f"Flash failed (exit {rc})."})
+        tracker.transition(JobPhase.FAILED, f"Flash failed (exit {rc})")
+    else:
+        tracker.transition(JobPhase.FAILED, "Flash failed (exit 1)")
     q.put({"type": "done", "rc": rc})
 
 
@@ -2328,8 +2416,8 @@ def _run_restore_zip_backup(body: dict, q: queue.Queue):
             time.sleep(0.5)
     else:
         log(f"Fast Restore: quick-formatting {device} ({prep_fs}) ...")
-        qdst = json.dumps(str(device))
-        qlabel = json.dumps(prep_label)
+        qdst = shlex.quote(str(device))
+        qlabel = shlex.quote(str(prep_label))
         mkfs_map = {
             "FAT32": ("fat32", f"mkfs.vfat -F 32 -n {qlabel}"),
             "EXFAT": ("ntfs", f"mkfs.exfat -n {qlabel}"),
@@ -2339,12 +2427,15 @@ def _run_restore_zip_backup(body: dict, q: queue.Queue):
         ptype, mcmd = mkfs_map.get(prep_fs, mkfs_map["EXFAT"])
         script = (
             f"set -euo pipefail\n"
-            f"for P in {qdst}?*; do [ -b \"$P\" ] && umount \"$P\" 2>/dev/null || true; done\n"
-            f"parted -s {qdst} mklabel msdos mkpart primary {ptype} 1MiB 100% set 1 boot on\n"
+            f"fail() {{ echo \"ERROR: $*\" >&2; exit 1; }}\n"
+            f"DEV={qdst}\n"
+            f"for P in \"$DEV\"?*; do [ -b \"$P\" ] && umount \"$P\" 2>/dev/null || true; done\n"
+            f"parted -s \"$DEV\" mklabel msdos mkpart primary {ptype} 1MiB 100% set 1 boot on\n"
             f"udevadm settle 2>/dev/null || sleep 1\n"
-            f"PART={qdst}1; [ -b \"$PART\" ] || PART={qdst}p1\n"
+            f"PART=\"${{DEV}}1\"; [ -b \"$PART\" ] || PART=\"${{DEV}}p1\"\n"
             f"{mcmd} \"$PART\"\n"
         )
+        script = _inject_linux_guard(script, str(device), body.get("fingerprint"))
         if sudo_script(script, q) != 0:
             return _finish_zip(1, f"Could not format {device}.")
         for _ in range(10):
@@ -2375,17 +2466,37 @@ def _run_restore_zip_backup(body: dict, q: queue.Queue):
             q.put({"type": "progress", "pct": pct, "label": label})
 
     try:
+        import stat as _stat
+        dst_root_resolved = dst_root.resolve()
+        has_strict_manifest = summary.get("format") == "yumi-file-backup-v1" and isinstance(manifest_files, dict)
+        max_extract_bytes = max(need_bytes, int(drive_bytes or 0)) if (need_bytes or drive_bytes) else 0
         with zipfile.ZipFile(zip_path, "r") as zf:
             for info in zf.infolist():
                 if info.is_dir() or info.filename == _BACKUP_MANIFEST_NAME:
                     continue
                 if cancel_event is not None and cancel_event.is_set():
                     return _finish_zip(2, "Restore cancelled by user")
+                mode = (info.external_attr >> 16) & 0o170000
+                if _stat.S_ISLNK(mode):
+                    msg = f"Unsafe symlink entry in backup archive: {info.filename!r}"
+                    log(msg, "error")
+                    return _finish_zip(1, msg)
                 rel = _safe_zip_relpath(info.filename)
                 if rel is None:
-                    log(f"Skipped unsafe path in archive: {info.filename}", "warn")
-                    continue
-                dp = dst_root / rel
+                    msg = f"Unsafe path in backup archive: {info.filename!r}"
+                    log(msg, "error")
+                    return _finish_zip(1, msg)
+                if has_strict_manifest and rel not in manifest_files:
+                    msg = f"Unexpected file not listed in backup manifest: {rel}"
+                    log(msg, "error")
+                    return _finish_zip(1, msg)
+                dp = (dst_root / rel).resolve()
+                try:
+                    dp.relative_to(dst_root_resolved)
+                except ValueError:
+                    msg = f"Backup entry escapes destination root: {info.filename!r}"
+                    log(msg, "error")
+                    return _finish_zip(1, msg)
                 dp.parent.mkdir(parents=True, exist_ok=True)
                 fh = hashlib.sha256()
                 with zf.open(info, "r") as zr, open(dp, "wb") as wf:
@@ -2395,18 +2506,33 @@ def _run_restore_zip_backup(body: dict, q: queue.Queue):
                         buf = zr.read(chunk_sz)
                         if not buf:
                             break
+                        copied += len(buf)
+                        if max_extract_bytes and copied > max_extract_bytes:
+                            msg = "Backup extraction exceeded allowed target capacity."
+                            log(msg, "error")
+                            return _finish_zip(1, msg)
                         wf.write(buf)
                         fh.update(buf)
-                        copied += len(buf)
                         _emit("Restoring files", copied, need_bytes, start_t)
                     wf.flush()
                 got_hex = fh.hexdigest()
-                exp_hex = (manifest_files.get(rel) or {}).get("sha256")
-                if exp_hex and got_hex != exp_hex:
+                meta = manifest_files.get(rel) or {}
+                exp_hex = str(meta.get("sha256") or "").strip().lower()
+                if has_strict_manifest and not exp_hex:
+                    msg = f"Backup manifest missing SHA-256 digest for {rel}."
+                    log(msg, "error")
+                    return _finish_zip(1, msg)
+                if exp_hex and not hmac.compare_digest(got_hex.lower(), exp_hex):
                     msg = f"Archive data mismatch while extracting {rel}."
                     log(msg, "error")
                     return _finish_zip(1, msg)
                 written_digests[rel] = got_hex
+        if has_strict_manifest:
+            missing = [k for k in manifest_files if k not in written_digests]
+            if missing:
+                msg = f"Backup archive is missing {len(missing)} file(s) listed in manifest (e.g. {missing[0]})."
+                log(msg, "error")
+                return _finish_zip(1, msg)
     except Exception as exc:
         log(f"File restore failed: {exc}", "error")
         return _finish_zip(1, str(exc))
@@ -3862,8 +3988,9 @@ def _try_fast_ventoy_clone(body: dict, q: queue.Queue, tracker: JobTracker,
     elif not IS_WINDOWS and dst_device:
         # Linux root path: partition + mkfs (+ tiny aux FAT partition if present) + copy used files only
         log(f"Fast Clone: quick-formatting {dst_device} ({prep_fs}) and copying {len(rel_files)} files ...")
-        qdst = json.dumps(str(dst_device))
-        qlabel = json.dumps(prep_label)
+        qdst = shlex.quote(str(dst_device))
+        qlabel = shlex.quote(str(prep_label))
+        qsrc_dev = shlex.quote(str(src_device))
         mkfs_map = {
             "FAT32": ("fat32", f"mkfs.vfat -F 32 -n {qlabel}"),
             "EXFAT": ("ntfs", f"mkfs.exfat -n {qlabel}"),
@@ -3881,42 +4008,49 @@ def _try_fast_ventoy_clone(body: dict, q: queue.Queue, tracker: JobTracker,
                 aux_end_mb = 1 + aux_mb
                 script = (
                     f"set -euo pipefail\n"
-                    f"for P in {qdst}?*; do [ -b \"$P\" ] && umount \"$P\" 2>/dev/null || true; done\n"
-                    f"parted -s {qdst} mklabel msdos "
+                    f"fail() {{ echo \"ERROR: $*\" >&2; exit 1; }}\n"
+                    f"DEV={qdst}\n"
+                    f"for P in \"$DEV\"?*; do [ -b \"$P\" ] && umount \"$P\" 2>/dev/null || true; done\n"
+                    f"parted -s \"$DEV\" mklabel msdos "
                     f"mkpart primary fat32 1MiB {aux_end_mb}MiB "
                     f"mkpart primary {part_type} {aux_end_mb}MiB 100% set 2 boot on\n"
                     f"udevadm settle 2>/dev/null || sleep 1\n"
-                    f"PA={qdst}1; [ -b \"$PA\" ] || PA={qdst}p1\n"
-                    f"PM={qdst}2; [ -b \"$PM\" ] || PM={qdst}p2\n"
+                    f"PA=\"${{DEV}}1\"; [ -b \"$PA\" ] || PA=\"${{DEV}}p1\"\n"
+                    f"PM=\"${{DEV}}2\"; [ -b \"$PM\" ] || PM=\"${{DEV}}p2\"\n"
                     f"{mkfs_cmd} \"$PM\"\n"
-                    f"dd if={json.dumps(src_device)} of=\"$PA\" bs=4M skip={int(aux_start)} "
+                    f"dd if={qsrc_dev} of=\"$PA\" bs=4M skip={int(aux_start)} "
                     f"count={int(aux_len)} iflag=skip_bytes,count_bytes 2>/dev/null || true\n"
                 )
             else:
                 main_end_mb = dst_mb - aux_mb - 2
                 script = (
                     f"set -euo pipefail\n"
-                    f"for P in {qdst}?*; do [ -b \"$P\" ] && umount \"$P\" 2>/dev/null || true; done\n"
-                    f"parted -s {qdst} mklabel msdos "
+                    f"fail() {{ echo \"ERROR: $*\" >&2; exit 1; }}\n"
+                    f"DEV={qdst}\n"
+                    f"for P in \"$DEV\"?*; do [ -b \"$P\" ] && umount \"$P\" 2>/dev/null || true; done\n"
+                    f"parted -s \"$DEV\" mklabel msdos "
                     f"mkpart primary {part_type} 1MiB {main_end_mb}MiB set 1 boot on "
                     f"mkpart primary fat32 {main_end_mb}MiB 100%\n"
                     f"udevadm settle 2>/dev/null || sleep 1\n"
-                    f"P1={qdst}1; [ -b \"$P1\" ] || P1={qdst}p1\n"
-                    f"P2={qdst}2; [ -b \"$P2\" ] || P2={qdst}p2\n"
+                    f"P1=\"${{DEV}}1\"; [ -b \"$P1\" ] || P1=\"${{DEV}}p1\"\n"
+                    f"P2=\"${{DEV}}2\"; [ -b \"$P2\" ] || P2=\"${{DEV}}p2\"\n"
                     f"{mkfs_cmd} \"$P1\"\n"
-                    f"dd if={json.dumps(src_device)} of=\"$P2\" bs=4M skip={int(aux_start)} "
+                    f"dd if={qsrc_dev} of=\"$P2\" bs=4M skip={int(aux_start)} "
                     f"count={int(aux_len)} iflag=skip_bytes,count_bytes 2>/dev/null || true\n"
                 )
         else:
             script = (
                 f"set -euo pipefail\n"
-                f"for P in {qdst}?*; do [ -b \"$P\" ] && umount \"$P\" 2>/dev/null || true; done\n"
-                f"parted -s {qdst} mklabel msdos mkpart primary {part_type} 1MiB 100% set 1 boot on\n"
+                f"fail() {{ echo \"ERROR: $*\" >&2; exit 1; }}\n"
+                f"DEV={qdst}\n"
+                f"for P in \"$DEV\"?*; do [ -b \"$P\" ] && umount \"$P\" 2>/dev/null || true; done\n"
+                f"parted -s \"$DEV\" mklabel msdos mkpart primary {part_type} 1MiB 100% set 1 boot on\n"
                 f"udevadm settle 2>/dev/null || sleep 1\n"
-                f"PART={qdst}1\n"
-                f"[ -b \"$PART\" ] || PART={qdst}p1\n"
+                f"PART=\"${{DEV}}1\"\n"
+                f"[ -b \"$PART\" ] || PART=\"${{DEV}}p1\"\n"
                 f"{mkfs_cmd} \"$PART\"\n"
             )
+        script = _inject_linux_guard(script, str(dst_device), body.get("dstFingerprint"))
         rc_fmt = sudo_script(script, q)
         if rc_fmt != 0:
             _finish_clone(1, f"Could not quick-format {dst_device} as {prep_fs}.")
@@ -3945,7 +4079,10 @@ def _try_fast_ventoy_clone(body: dict, q: queue.Queue, tracker: JobTracker,
         if not _append_windows_tail_partition(
             src_device, str(dst_device), dst_letters_cur, dst_rem, aux_fat, q, mounted_letter=mounted_l,
         ):
-            log("Main files cloned & verified, though auxiliary boot partition could not be appended.", "warn")
+            msg = "Auxiliary boot partition could not be appended after file clone; destination may not boot."
+            log(msg, "error")
+            _finish_clone(1, msg)
+            return True
     if rc == 0:
         log(f"Fast Clone complete ({len(rel_files)} files copied cleanly, skipped empty disk space).", "success")
     _finish_clone(rc)
@@ -4186,10 +4323,9 @@ def run_clone_drive(body: dict, q: queue.Queue):
                "cannot clone.")
         log(msg, "error")
         return _finish_clone(1, msg)
-    qsrc = json.dumps(src_device)
-    qdst = json.dumps(dst_device)
-    BLOCK = 4 * 1024 * 1024
-    count_flag = f" count={cap_bytes // BLOCK}" if cap_bytes else ""
+    qsrc = shlex.quote(str(src_device))
+    qdst = shlex.quote(str(dst_device))
+    count_flag = f" count={int(cap_bytes)} iflag=count_bytes" if cap_bytes else ""
     verify_block = ""
     if verify:
         # Hash only the range actually copied on both sides, so a smaller-
@@ -4197,8 +4333,8 @@ def run_clone_drive(body: dict, q: queue.Queue):
         # trivially "fail" verification for bytes that were never copied.
         verify_block = f"""\
 echo "Verifying clone - re-reading the destination drive and comparing against the source ..."
-HASH_SRC=$(head -c {cap_bytes} {qsrc} | sha256sum | cut -d' ' -f1)
-HASH_DST=$(head -c {cap_bytes} {qdst} | sha256sum | cut -d' ' -f1)
+HASH_SRC=$(head -c {int(cap_bytes)} "$SRC" | sha256sum | cut -d' ' -f1)
+HASH_DST=$(head -c {int(cap_bytes)} "$DST" | sha256sum | cut -d' ' -f1)
 if [ "$HASH_SRC" = "$HASH_DST" ]; then
     echo "Verification passed - written data matches the source."
 else
@@ -4208,25 +4344,30 @@ fi
 """
     script = f"""\
 set -uo pipefail
+SRC={qsrc}
+DST={qdst}
 fail() {{ echo "ERROR: $*" >&2; exit 1; }}
-[ "$(lsblk -dnro TYPE {qdst} 2>/dev/null)" = "disk" ] || fail "{dst_device} is not a whole disk."
-echo "Unmounting {dst_device} partitions ..."
+[ "$(readlink -f "$SRC")" != "$(readlink -f "$DST")" ] || fail "Source and destination are the same device."
+[ "$(lsblk -dnro TYPE "$DST" 2>/dev/null)" = "disk" ] || fail "$DST is not a whole disk."
+echo "Unmounting $DST partitions ..."
 for ATTEMPT in 1 2 3; do
-    MOUNTED=$(lsblk -nrpo NAME,MOUNTPOINT {qdst} 2>/dev/null | awk 'NF>=2 && $2 != "" {{print $1}}')
+    MOUNTED=$(lsblk -nrpo NAME,MOUNTPOINT "$DST" 2>/dev/null | awk 'NF>=2 && $2 != "" {{print $1}}')
     [ -z "$MOUNTED" ] && break
     for PART in $MOUNTED; do umount "$PART" 2>/dev/null || true; done
     sleep 1
 done
-STILL=$(lsblk -nrpo NAME,MOUNTPOINT {qdst} 2>/dev/null | awk 'NF>=2 && $2 != "" {{print $1" -> "$2}}')
-[ -z "$STILL" ] || {{ echo "$STILL" >&2; fail "Couldn't unmount everything on {dst_device}. Close programs using it and try again. Nothing was copied."; }}
+STILL=$(lsblk -nrpo NAME,MOUNTPOINT "$DST" 2>/dev/null | awk 'NF>=2 && $2 != "" {{print $1" -> "$2}}')
+[ -z "$STILL" ] || {{ echo "$STILL" >&2; fail "Couldn't unmount everything on $DST. Close programs using it and try again. Nothing was copied."; }}
 # Clear every old partition table / signature, including a GPT backup header at
 # the end of the disk, so no old (hidden) partition survives past the copied range.
 if command -v wipefs >/dev/null 2>&1; then
-    wipefs -a {qdst} >/dev/null 2>&1 || echo "Note: couldn't clear old signatures (continuing)."
+    wipefs -a "$DST" >/dev/null 2>&1 || echo "Note: couldn't clear old signatures (continuing)."
 fi
-echo "Cloning {src_device} to {dst_device} ..."
+echo "Cloning $SRC to $DST ..."
 echo "WARNING: EVERYTHING ON THE DESTINATION DISK WILL BE ERASED, INCLUDING ANY OTHER PARTITIONS ON IT."
-dd if={qsrc} of={qdst} bs=4M conv=fsync status=progress{count_flag}
+dd if="$SRC" of="$DST" bs=4M conv=fsync status=progress{count_flag}
+DD_RC=$?
+[ "$DD_RC" -eq 0 ] || fail "dd clone failed (exit $DD_RC) - the destination may be partially written."
 sync
 {verify_block}echo "Clone complete."
 """

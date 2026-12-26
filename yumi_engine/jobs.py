@@ -234,6 +234,104 @@ def _find_install_image(root: Path) -> Optional[Path]:
                                      rank[p.name.lower()], len(p.relative_to(root).parts)))
 
 
+def _safe_diskpart_label(label: str, fs: str = "") -> str:
+    """Return a diskpart/mkfs-safe volume label free of newlines, quotes, and shell metacharacters."""
+    cleaned = re.sub(r"[^A-Za-z0-9 _.-]+", "", str(label or "YUMI")).strip() or "YUMI"
+    return cleaned[:11] if str(fs or "").strip().upper() == "FAT32" else cleaned[:32]
+
+
+def _safe_diskpart_fs(fs: str) -> str:
+    """Restrict filesystem passed to diskpart format commands to an explicit allowlist."""
+    norm = str(fs or "exFAT").strip().upper()
+    if norm in ("FAT", "FAT32", "VFAT"):
+        return "fat32"
+    if norm == "NTFS":
+        return "ntfs"
+    return "exfat"
+
+
+def _pick_free_drive_letter(preferred: str = "B") -> Optional[str]:
+    """Return an unused Windows drive letter (preferring *preferred*, skipping A/B/C fallbacks safely)."""
+    used = set()
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            mask = ctypes.windll.kernel32.GetLogicalDrives()
+            for i in range(26):
+                if mask & (1 << i):
+                    used.add(chr(ord("A") + i))
+        except Exception:
+            ignored()
+    candidates = [preferred.upper()] + [ch for ch in "ZYXWVUTSRQPONMLKJIHGFEDB" if ch != preferred.upper()]
+    for ch in candidates:
+        if ch.isalpha() and ch not in used and f"{ch}:" not in _BUSY_LETTERS:
+            return ch
+    return None
+
+
+def _safe_zip_extract(zip_path: Path, dest_dir: Path, *, max_uncompressed_bytes: int = 512 * 1024 * 1024) -> None:
+    """Validate ZIP integrity, member paths, symlinks, ADS, and total uncompressed size before extracting."""
+    import stat as _stat
+    if not zipfile.is_zipfile(zip_path):
+        raise RuntimeError(f"Not a valid ZIP archive: {zip_path.name}")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    root_resolved = dest_dir.resolve()
+    total_size = 0
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        bad = zf.testzip()
+        if bad is not None:
+            raise RuntimeError(f"Corrupt entry in archive {zip_path.name}: {bad!r}")
+        members = []
+        for info in zf.infolist():
+            name = info.filename
+            if not name or "\x00" in name:
+                raise RuntimeError(f"Invalid archive member name: {name!r}")
+            if "\\" in name or name.startswith("/") or ":" in name:
+                raise RuntimeError(f"Unsafe path in archive {zip_path.name}: {name!r}")
+            parts = [p for p in name.replace("\\", "/").split("/") if p]
+            if any(p == ".." for p in parts):
+                raise RuntimeError(f"Path traversal in archive {zip_path.name}: {name!r}")
+            mode = (info.external_attr >> 16) & 0o170000
+            if _stat.S_ISLNK(mode):
+                raise RuntimeError(f"Unsafe symlink in archive {zip_path.name}: {name!r}")
+            if not info.is_dir():
+                total_size += max(0, int(info.file_size))
+                if total_size > max_uncompressed_bytes:
+                    raise RuntimeError(f"Archive {zip_path.name} exceeds uncompressed safety limit ({max_uncompressed_bytes} bytes)")
+            target = (dest_dir / name).resolve()
+            try:
+                target.relative_to(root_resolved)
+            except ValueError as exc:
+                raise RuntimeError(f"Archive entry escapes target directory: {name!r}") from exc
+            members.append(info)
+        zf.extractall(dest_dir, members=members)
+
+
+class _SafeHttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject redirects that downgrade HTTPS to HTTP or switch to non-HTTP(S) schemes."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old_scheme = (urlsplit(req.full_url).scheme or "").lower()
+        new_scheme = (urlsplit(newurl).scheme or "").lower()
+        if new_scheme not in ("http", "https"):
+            raise urllib.error.HTTPError(req.full_url, code, f"Blocked redirect to disallowed scheme: {new_scheme!r}", headers, fp)
+        if old_scheme == "https" and new_scheme != "https":
+            raise urllib.error.HTTPError(req.full_url, code, "Blocked insecure HTTPS-to-HTTP redirect downgrade", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_url_safe(req, timeout: int = 30, context=None):
+    # Respect unittest mocks replacing urllib.request.urlopen while enforcing
+    # redirect downgrade protection against real stdlib urlopen.
+    if getattr(urllib.request.urlopen, "__module__", "") != "urllib.request":
+        return urllib.request.urlopen(req, timeout=timeout, context=context)
+    handlers = [_SafeHttpsRedirectHandler()]
+    if context is not None:
+        handlers.append(urllib.request.HTTPSHandler(context=context))
+    opener = urllib.request.build_opener(*handlers)
+    return opener.open(req, timeout=timeout)
+
+
 def _inner_isos(root: Path) -> List[Path]:
     """ISO files inside an extracted archive, largest first - many Windows builds
     (X-Lite, Tiny11, ...) are shipped as a .7z / .zip / .rar holding the ISO."""
@@ -314,8 +412,21 @@ def run_vhd_install(body: dict, q: queue.Queue):
     vhdx_tmp = tmp_dir / vhdx_name
     diskpart_create = tmp_dir / "create_vhd.txt"
     diskpart_detach = tmp_dir / "detach_vhd.txt"
-    vhd_label = "Win11"
+    vhd_label = _safe_diskpart_label(body.get("vhdLabel") or "Win11", "NTFS")
+    vhd_letter_pref = _pick_free_drive_letter("B")
+    if not vhd_letter_pref:
+        log("No free Windows drive letter available to attach VHDX.", "error")
+        q.put({"type": "done", "rc": 1})
+        return
+    vhd_busy_tag = f"{vhd_letter_pref}:"
     vhdx_copying: Optional[Path] = None   # the .copying file while the VHDX goes to the drive
+    tracker = JobTracker(
+        "vhd_install",
+        q,
+        target=f"{iso_name} -> {dest_vhdx}",
+        cancel_event=body.get("cancel_event"),
+    )
+    tracker.transition(JobPhase.VALIDATING, "Preparing Windows-on-VHD workspace")
 
     def detach_vhd():
         """Best-effort VHD detach - called on both success and failure paths."""
@@ -323,7 +434,7 @@ def run_vhd_install(body: dict, q: queue.Queue):
             _run(["diskpart", "/S", str(diskpart_detach)], capture_output=True, timeout=60)
         except Exception:
             ignored()
-        _BUSY_LETTERS.discard("B:")
+        _BUSY_LETTERS.discard(vhd_busy_tag)
 
     try:
         # ── Step 1: ventoy_vhdboot.img ────────────────────────────────────────
@@ -331,17 +442,28 @@ def run_vhd_install(body: dict, q: queue.Queue):
             log("Downloading ventoy_vhdboot.zip ...")
             ventoy_dir.mkdir(parents=True, exist_ok=True)
             zip_tmp = tmp_dir / "ventoy_vhdboot.zip"
-
-            def _dl_progress(count, block, total):
-                if total > 0:
-                    pct = min(int(count * block / total * 100), 100)
-                    q.put({"type": "progress", "pct": pct,
-                           "label": f"Downloading ventoy_vhdboot.zip ... {pct}%"})
-
-            urllib.request.urlretrieve(vhdboot_url, zip_tmp, _dl_progress)
-            log("Extracting ventoy_vhdboot.zip ...")
-            with zipfile.ZipFile(zip_tmp) as zf:
-                zf.extractall(tmp_dir / "vhdboot")
+            expected_vhdboot_sha = str(body.get("vhdboot_sha256") or os.environ.get("YUMI_VHDBOOT_SHA256") or "").strip()
+            try:
+                download_to_file(
+                    vhdboot_url,
+                    zip_tmp,
+                    q,
+                    label="ventoy_vhdboot.zip",
+                    cancel_event=body.get("cancel_event"),
+                    max_bytes=64 * 1024 * 1024,
+                    expected_sha256=expected_vhdboot_sha or None,
+                )
+            except DownloadCancelled:
+                tracker.transition(JobPhase.CANCELLED, "ventoy_vhdboot download cancelled")
+                q.put({"type": "done", "rc": 2})
+                return
+            except DownloadError as exc:
+                log(f"ventoy_vhdboot.zip download failed: {exc}", "error")
+                tracker.transition(JobPhase.FAILED, str(exc))
+                q.put({"type": "done", "rc": 1})
+                return
+            log("Validating and extracting ventoy_vhdboot.zip ...")
+            _safe_zip_extract(zip_tmp, tmp_dir / "vhdboot", max_uncompressed_bytes=128 * 1024 * 1024)
             # Path inside zip: ventoy_vhdboot/Win10Based/ventoy_vhdboot.img
             img_src = (tmp_dir / "vhdboot" / "ventoy_vhdboot"
                        / "Win10Based" / "ventoy_vhdboot.img")
@@ -349,6 +471,7 @@ def run_vhd_install(body: dict, q: queue.Queue):
                 found = list((tmp_dir / "vhdboot").rglob("ventoy_vhdboot.img"))
                 if not found:
                     log("ventoy_vhdboot.img not found in downloaded zip.", "error")
+                    tracker.transition(JobPhase.FAILED, "ventoy_vhdboot.img missing")
                     q.put({"type": "done", "rc": 1})
                     return
                 img_src = found[0]
@@ -363,8 +486,8 @@ def run_vhd_install(body: dict, q: queue.Queue):
             f'select vdisk file="{vhdx_tmp}"\n'
             f'attach vdisk\n'
             f'create par pri\n'
-            f'assign letter=B\n'
-            f'format fs=ntfs quick label={vhd_label}\n'
+            f'assign letter={vhd_letter_pref}\n'
+            f'format fs=ntfs quick label="{vhd_label}"\n'
             f'active\n'
             f'exit\n',
             encoding="utf-8",
@@ -377,28 +500,24 @@ def run_vhd_install(body: dict, q: queue.Queue):
         )
 
         # ── Step 3: Create and attach VHDX ────────────────────────────────────
-        log(f"Creating {vhd_size_mb} MB VHDX ...")
-        _BUSY_LETTERS.add("B:")      # diskpart assigns it letter B
+        log(f"Creating {vhd_size_mb} MB VHDX (letter {vhd_letter_pref}:) ...")
+        _BUSY_LETTERS.add(vhd_busy_tag)
+        tracker.transition(JobPhase.EXECUTING, f"Creating VHDX on {vhd_letter_pref}:")
         r = _run(["diskpart", "/S", str(diskpart_create)],
                  capture_output=True, text=True, timeout=180)
         if r.returncode != 0:
             log(f"diskpart create failed:\n{r.stdout}\n{r.stderr}", "error")
+            tracker.transition(JobPhase.FAILED, "diskpart create failed")
             q.put({"type": "done", "rc": 1})
             return
         log("VHDX created and attached.", "success")
 
-        # ── Step 4: Find VHD drive letter via PowerShell ──────────────────────
-        ps = (
-            f"Get-Volume | Where-Object {{ $_.FileSystemLabel -eq '{vhd_label}' }} "
-            f"| Select-Object -ExpandProperty DriveLetter"
-        )
-        r2 = _run(["powershell", "-NoProfile", "-Command", ps],
-                  capture_output=True, text=True, timeout=25)
-        vhd_letter = r2.stdout.strip().upper()
-        if not vhd_letter or len(vhd_letter) != 1 or not vhd_letter.isalpha():
-            log(f"Could not determine VHD drive letter (got: {r2.stdout!r}). "
-                f"Drive letter B may already be in use - free it and retry.", "error")
+        # ── Step 4: Confirm assigned VHD drive letter ─────────────────────────
+        vhd_letter = vhd_letter_pref
+        if not Path(f"{vhd_letter}:\\").exists():
+            log(f"Expected VHD drive letter {vhd_letter}:\\ was not mounted after diskpart attach.", "error")
             detach_vhd()
+            tracker.transition(JobPhase.FAILED, f"VHD letter {vhd_letter}: missing")
             q.put({"type": "done", "rc": 1})
             return
         vhd_drive = Path(f"{vhd_letter}:\\")
@@ -539,6 +658,7 @@ def run_vhd_install(body: dict, q: queue.Queue):
         else:
             log("Neither DISM (System32\\Dism.exe) nor wimlib-imagex.exe found.", "error")
             detach_vhd()
+            tracker.transition(JobPhase.FAILED, "Neither DISM nor wimlib-imagex found")
             q.put({"type": "done", "rc": 1})
             return
 
@@ -611,12 +731,14 @@ def run_vhd_install(body: dict, q: queue.Queue):
             except OSError:
                 ignored()
         detach_vhd()
+        tracker.transition(JobPhase.FAILED, str(e))
         q.put({"type": "done", "rc": 1})
         return
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
     log("Done.", "success")
+    tracker.transition(JobPhase.COMPLETED, "VHD install completed")
     q.put({"type": "done", "rc": 0})
 
 
@@ -1229,7 +1351,14 @@ def run_download_portableemu(body: dict, q: queue.Queue):
 
         max_bytes = int(body.get("max_download_bytes") or fetch_qemu.MAX_DOWNLOAD_BYTES)
         allow_unverified = bool(body.get("allow_unverified", False))
-        url = str(body.get("url") or PORTABLEEMU_ZIP_URL)
+        url = str(body.get("url") or PORTABLEEMU_ZIP_URL).strip()
+        _u_parsed = urlsplit(url)
+        if _u_parsed.scheme.lower() != "https" and not (
+            _u_parsed.scheme.lower() == "http" and (_u_parsed.hostname or "").lower() in ("127.0.0.1", "localhost")
+        ):
+            log(f"PortableEMU download refused: insecure or disallowed URL scheme in {url}", "error")
+            q.put({"type": "done", "rc": 1})
+            return
         expected_sha = fetch_qemu.resolve_expected_sha256(
             url,
             expected_sha256=body.get("expected_sha256"),
@@ -1397,7 +1526,7 @@ def download_to_file(url: str, tmp_path: Path, q: queue.Queue, label: str = "",
     req = urllib.request.Request(url, headers=headers)
 
     try:
-        resp = urllib.request.urlopen(req, timeout=30, context=_https_context())
+        resp = _open_url_safe(req, timeout=30, context=_https_context())
     except urllib.error.HTTPError as e:
         if e.code == 416:
             cr = e.headers.get("Content-Range", "") if e.headers else ""
@@ -1725,8 +1854,10 @@ def _windows_format_reserved_space(disk_num: str, fs: str, label: str, q: queue.
         return 1
     new_part = max(part_nums)
 
+    safe_fs = _safe_diskpart_fs(fs)
+    safe_label = _safe_diskpart_label(label, safe_fs)
     format_lines = [f"sel disk {disk_num}", f"sel partition {new_part}",
-                     f"format fs={fs.lower()} quick label={label}",
+                     f'format fs={safe_fs} quick label="{safe_label}"',
                      "assign", "exit"]
     rc = _run_diskpart_lines(format_lines)
     if rc != 0:
@@ -1743,8 +1874,9 @@ def _linux_format_reserved_space_script(device: str, reserve_mb: int, fs: str, l
     left unallocated. Mirrors the create-then-format split used on
     Windows for the same underlying reason: some tools want the kernel to
     have re-read the partition table before formatting the new node."""
-    qdev   = json.dumps(device)
-    qlabel = json.dumps(label)
+    qdev   = shlex.quote(str(device))
+    safe_label = _safe_diskpart_label(label, fs)
+    qlabel = shlex.quote(safe_label)
     fs_l   = fs.lower()
 
     if fs_l == "ext4":
@@ -1786,7 +1918,7 @@ NEWPART=$(lsblk -lnpo NAME {qdev} | tail -1)
 if [ -z "$NEWPART" ] || [ "$NEWPART" = {qdev} ]; then
     echo "ERROR: could not identify the newly created partition - leaving reserved space unformatted." >&2
 else
-    echo "Formatting $NEWPART as {fs} (label: {label}) ..."
+    echo "Formatting $NEWPART as {fs} (label: {safe_label}) ..."
     {mkfs_cmd}
     if [ $? -eq 0 ]; then
         echo "Reserved space formatted as {fs}."
@@ -1897,8 +2029,7 @@ def run_prepare(body: dict, q: queue.Queue):
         tmp_dir = Path(tempfile.mkdtemp(prefix="yumi-ventoy-"))
         try:
             log(f"Extracting {ventoy_zip.name} ...")
-            with zipfile.ZipFile(ventoy_zip) as zf:
-                zf.extractall(tmp_dir)
+            _safe_zip_extract(ventoy_zip, tmp_dir, max_uncompressed_bytes=512 * 1024 * 1024)
 
             v2d = _find_ventoy2disk(tmp_dir)
             if not v2d:
@@ -2301,10 +2432,11 @@ def run_prepare(body: dict, q: queue.Queue):
         return _finish_prep(1, err_msg=msg)
 
     flag    = "-u" if mode == "update" else "-I"
-    qdev    = json.dumps(device)
-    qlabel  = json.dumps(label)
-    qscript = json.dumps(str(YUMI2DISK))
-    qdir    = json.dumps(str(VENTOY_DIR))
+    safe_label = _safe_diskpart_label(label, fs)
+    qdev    = shlex.quote(str(device))
+    qlabel  = shlex.quote(safe_label)
+    qscript = shlex.quote(str(YUMI2DISK))
+    qdir    = shlex.quote(str(VENTOY_DIR))
 
     # Ventoy2Disk.sh's own CLI (per its usage text / VentoyWorker.sh):
     #   -r SIZE_MiB   preserve space at the bottom of the disk (only for install)
@@ -2324,8 +2456,8 @@ def run_prepare(body: dict, q: queue.Queue):
         if reserve_mb and reserve_mb != "0":
             try:
                 reserve_mb_int = int(reserve_mb)
-                extra_flags += ["-r", reserve_mb]
-                log(f"Reserving {reserve_mb} MB at end of disk")
+                extra_flags += ["-r", str(reserve_mb_int)]
+                log(f"Reserving {reserve_mb_int} MB at end of disk")
             except ValueError:
                 reserve_mb_int = 0
                 log(f"Invalid reserve value '{reserve_mb}' - ignored", "warn")
@@ -2372,13 +2504,19 @@ def run_prepare(body: dict, q: queue.Queue):
     _lock_sh = _lock_marker_shell("$VDRIVE_MOUNTPOINT")
     script = f"""\
 set -uo pipefail
-DEV={shlex.quote(device)}
+DEV={qdev}
 fail() {{ echo "ERROR: $*" >&2; exit 1; }}
-for PART in {device}[0-9]* {device}p[0-9]* {device}; do
-    [ -b "$PART" ] || continue
-    MNT=$(lsblk -no MOUNTPOINT "$PART" 2>/dev/null | grep -v '^$' | head -1 || true)
-    [ -n "$MNT" ] && umount -l "$PART" 2>/dev/null || true
+for ATTEMPT in 1 2 3; do
+    MOUNTED=$(lsblk -nrpo NAME,MOUNTPOINT "$DEV" 2>/dev/null | awk 'NF>=2 && $2 != "" {{print $1}}')
+    [ -z "$MOUNTED" ] && break
+    for PART in $MOUNTED; do umount "$PART" 2>/dev/null || true; done
+    sleep 1
 done
+STILL=$(lsblk -nrpo NAME,MOUNTPOINT "$DEV" 2>/dev/null | awk 'NF>=2 && $2 != "" {{print $1" -> "$2}}')
+if [ -n "$STILL" ]; then
+    echo "$STILL" >&2
+    fail "Could not unmount all partitions on $DEV. Close programs using it and retry."
+fi
 cd {qdir}
 if [ "{flag}" = "-I" ] && [ "{'1' if ' -n' in (' ' + str(qextra)) else '0'}" = "0" ] \
         && command -v wipefs >/dev/null 2>&1; then
@@ -2387,12 +2525,12 @@ if [ "{flag}" = "-I" ] && [ "{'1' if ' -n' in (' ' + str(qextra)) else '0'}" = "
     # at byte 32769 of a stick an ISO was written to, or a GPT backup header.
     wipefs -a "$DEV" >/dev/null 2>&1 || true
 fi
-echo "Running: {YUMI2DISK.name} {flag} {qextra} -L {label} {device}"
+echo "Running: {YUMI2DISK.name} {flag} {qextra} -L {safe_label} $DEV"
 # Ventoy asks "Continue? (y/n)" then "Double-check. Continue? (y/n)" (update:
 # just the first) - the GUI already confirmed with the user, so answer both.
-printf 'y\\ny\\n' | bash {qscript} {flag} {qextra} -L {qlabel} {qdev} 2>&1
+printf 'y\\ny\\n' | bash {qscript} {flag} {qextra} -L {qlabel} "$DEV" 2>&1
 STATUS=$?
-[ $STATUS -eq 0 ] && echo "YUMI bootloader {'updated' if mode == 'update' else 'installed'} on {device}." \\
+[ $STATUS -eq 0 ] && echo "YUMI bootloader {'updated' if mode == 'update' else 'installed'} on $DEV." \\
                   || {{ echo "ERROR: {YUMI2DISK.name} exited $STATUS" >&2; exit $STATUS; }}
 
 FOREIGN_UPDATE={qforeign}
@@ -3917,8 +4055,8 @@ def run_wipe(body: dict, q: queue.Queue):
         if not drive_letter.endswith(":"):
             drive_letter += ":"
         letter_only = drive_letter[0]
-        label = body.get("label", "YUMI")
-        fs    = body.get("fs", "exFAT")
+        label = _safe_diskpart_label(body.get("label", "YUMI"), body.get("fs", "exFAT"))
+        fs    = _safe_diskpart_fs(body.get("fs", "exFAT"))
 
         live_fp = _guard_job_target(body, q, letter=drive_letter, erase=True)
         if live_fp is None:
@@ -3965,7 +4103,7 @@ def run_wipe(body: dict, q: queue.Queue):
         format_lines = [
             f"sel disk {disk_num}",
             "sel partition 1",
-            f"format fs={fs} quick label={label}",
+            f'format fs={fs} quick label="{label}"',
             f"assign letter={letter_only}",
             "exit",
         ]
@@ -4104,64 +4242,70 @@ def run_wipe(body: dict, q: queue.Queue):
         log(recovery_guidance("wipe_drive", "dry_run"))
         return _finish_wipe(0, err_msg="Dry-run validated")
 
-    qdev   = json.dumps(device)
-    label  = body.get("label", "YUMI")
-    qlabel = json.dumps(label)
+    qdev   = shlex.quote(str(device))
+    label  = _safe_diskpart_label(body.get("label", "YUMI"), "EXFAT")
+    qlabel = shlex.quote(label)
     script = f"""\
 set -uo pipefail
+DEV={qdev}
+fail() {{ echo "ERROR: $*" >&2; exit 1; }}
 
 # ── Unmount all partitions (covers sda1, nvme0n1p1, mmcblk0p1) ───────────────
-echo "Unmounting {device} partitions ..."
-for PART in {device}[0-9]* {device}p[0-9]*; do
-    [ -b "$PART" ] || continue
-    umount -l "$PART" 2>/dev/null || true
+echo "Unmounting $DEV partitions ..."
+for ATTEMPT in 1 2 3; do
+    MOUNTED=$(lsblk -nrpo NAME,MOUNTPOINT "$DEV" 2>/dev/null | awk 'NF>=2 && $2 != "" {{print $1}}')
+    [ -z "$MOUNTED" ] && break
+    for PART in $MOUNTED; do umount "$PART" 2>/dev/null || true; done
+    sleep 1
 done
-sleep 1
+STILL=$(lsblk -nrpo NAME,MOUNTPOINT "$DEV" 2>/dev/null | awk 'NF>=2 && $2 != "" {{print $1" -> "$2}}')
+if [ -n "$STILL" ]; then
+    echo "$STILL" >&2
+    fail "Could not unmount all partitions on $DEV. Close programs using it and try again."
+fi
 
 # ── Wipe existing partition table / filesystem signatures ─────────────────────
-echo "Wiping partition table on {device} ..."
+echo "Wiping partition table on $DEV ..."
 if command -v wipefs >/dev/null 2>&1; then
-    wipefs -a {qdev} 2>&1
+    wipefs -a "$DEV" 2>&1 || fail "wipefs failed on $DEV."
 else
-    dd if=/dev/zero of={qdev} bs=1M count=1 conv=fsync 2>/dev/null || true
-    SIZE=$(blockdev --getsize64 {qdev} 2>/dev/null || echo 0)
+    dd if=/dev/zero of="$DEV" bs=1M count=1 conv=fsync 2>/dev/null || fail "Failed wiping start of $DEV."
+    SIZE=$(blockdev --getsize64 "$DEV" 2>/dev/null || echo 0)
     if [ "$SIZE" -gt 2097152 ]; then
-        dd if=/dev/zero of={qdev} bs=1M count=1 seek=$(( SIZE/1048576 - 1 )) conv=fsync 2>/dev/null || true
+        dd if=/dev/zero of="$DEV" bs=1M count=1 seek=$(( SIZE/1048576 - 1 )) conv=fsync 2>/dev/null || fail "Failed wiping end of $DEV."
     fi
 fi
 
 # ── Create new MBR partition table with a single primary partition ────────────
 echo "Creating new MBR partition table ..."
 if command -v parted >/dev/null 2>&1; then
-    parted -s {qdev} mklabel msdos mkpart primary 1MiB 100% 2>&1
+    parted -s "$DEV" mklabel msdos mkpart primary 1MiB 100% 2>&1 || fail "parted failed on $DEV."
 elif command -v fdisk >/dev/null 2>&1; then
-    printf 'o\\nn\\np\\n1\\n\\n\\nw\\n' | fdisk {qdev} 2>&1
+    printf 'o\\nn\\np\\n1\\n\\n\\nw\\n' | fdisk "$DEV" 2>&1 || fail "fdisk failed on $DEV."
 else
-    echo "ERROR: Neither parted nor fdisk found." >&2
-    exit 1
+    fail "Neither parted nor fdisk found."
 fi
 
-partprobe {qdev} 2>/dev/null || blockdev --rereadpt {qdev} 2>/dev/null || true
+partprobe "$DEV" 2>/dev/null || blockdev --rereadpt "$DEV" 2>/dev/null || true
 udevadm settle --timeout=10 2>/dev/null || true
 sleep 2
 
 # ── Locate the new partition (sda→sda1, nvme0n1→nvme0n1p1, mmcblk0→mmcblk0p1)
 PART=""
-for CANDIDATE in {device}1 {device}p1; do
+for CANDIDATE in "${{DEV}}1" "${{DEV}}p1"; do
     [ -b "$CANDIDATE" ] && PART="$CANDIDATE" && break
 done
 if [ -z "$PART" ]; then
-    echo "ERROR: Could not find partition on {device} after partitioning." >&2
-    exit 1
+    fail "Could not find partition on $DEV after partitioning."
 fi
 echo "Partition: $PART"
 
 # ── Format as exFAT ──────────────────────────────────────────────────────────
 echo "Formatting $PART as exFAT (label: {label}) ..."
 if command -v mkfs.exfat >/dev/null 2>&1; then
-    mkfs.exfat -n {qlabel} "$PART" 2>&1
+    mkfs.exfat -n {qlabel} "$PART" 2>&1 || fail "mkfs.exfat failed on $PART."
 elif command -v mkexfatfs >/dev/null 2>&1; then
-    mkexfatfs -n {qlabel} "$PART" 2>&1
+    mkexfatfs -n {qlabel} "$PART" 2>&1 || fail "mkexfatfs failed on $PART."
 else
     echo "ERROR: mkfs.exfat not found. Install exfatprogs or exfat-utils:" >&2
     echo "  Ubuntu/Debian: sudo apt install exfatprogs" >&2
@@ -4182,11 +4326,10 @@ echo "Drive wiped and formatted as exFAT."
     if rc == 0:
         tracker.transition(JobPhase.VERIFYING, "Validating post-wipe partition layout")
         post_lay = _linux_partition_layout(device)
-        if post_lay:
-            ok_lay, why_lay = validate_partition_layout(post_lay, expected_min_partitions=1)
-            if not ok_lay:
-                log(why_lay, "error")
-                rc = 1
+        ok_lay, why_lay = validate_partition_layout(post_lay, expected_min_partitions=1)
+        if not ok_lay:
+            log(why_lay, "error")
+            rc = 1
     _finish_wipe(rc)
 
 

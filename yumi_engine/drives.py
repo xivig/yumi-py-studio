@@ -1396,8 +1396,11 @@ def fingerprint_mismatch(expected: Optional[dict], live: Optional[dict]) -> str:
         if isinstance(ep, int) and isinstance(lp, int) and ep != lp:
             return (f"its partition count changed ({lp} now, {ep} when you confirmed it)")
     eb, lb = _fp_norm(expected.get("bus")), _fp_norm(live.get("bus"))
-    if eb and lb and eb != lb:
-        return "its connection type changed"
+    if eb:
+        if not lb:
+            return "its connection type can no longer be read"
+        if eb != lb:
+            return "its connection type changed"
     return ""
 
 
@@ -1558,6 +1561,18 @@ def _linux_identity_guard_snippet(device: str, fp: Optional[dict]) -> str:
                 f'[ "$(lsblk -dno {col} "$_GDEV" 2>/dev/null | head -n1 | tr -d "[:space:]")" = '
                 f'{shlex.quote(v)} ] || fail "$_GDEV: the {what} no longer matches the drive you '
                 'confirmed - the device name may have changed. Nothing was changed."')
+    model_v = re.sub(r"\s+", " ", str(fp.get("model") or "")).strip().lower()
+    if model_v:
+        lines.append(
+            f'[ "$(lsblk -dno MODEL "$_GDEV" 2>/dev/null | head -n1 | tr -s "[:space:]" " " | sed "s/^ //;s/ $//" | tr "[:upper:]" "[:lower:]")" = '
+            f'{shlex.quote(model_v)} ] || fail "$_GDEV: the model no longer matches the drive you '
+            'confirmed - the device name may have changed. Nothing was changed."')
+    bus_v = re.sub(r"\s+", "", str(fp.get("bus") or "")).lower()
+    if bus_v:
+        lines.append(
+            f'[ "$(lsblk -dno TRAN "$_GDEV" 2>/dev/null | head -n1 | tr -d "[:space:]" | tr "[:upper:]" "[:lower:]")" = '
+            f'{shlex.quote(bus_v)} ] || fail "$_GDEV: the connection type no longer matches the drive you '
+            'confirmed - the device name may have changed. Nothing was changed."')
     return "\n".join(lines)
 
 

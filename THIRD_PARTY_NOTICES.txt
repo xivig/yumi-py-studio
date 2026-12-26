@@ -43,6 +43,22 @@ BUNDLED WITH THE DRIVE FILES
    Each is bundled under its own open-source license (Ventoy is mainly GPL-3.0: https://github.com/ventoy/Ventoy). See the license
    files shipped with each tool.
 
+10. wimlib (YUMI4Windows/tools/wimlib: wimlib-imagex.exe, libwim-15.dll)
+    Licensed under GPLv3+ / LGPLv3+ (with bundled CC0, libdivsufsort-lite, libxml2, and winpthreads components).
+    See YUMI4Windows/tools/wimlib/COPYING*.txt and https://wimlib.net.
+
+11. Cygwin runtime (YUMI4Windows/tools/cygwin1.dll, cyggcc_s-1.dll)
+    Bundled with dd.exe / mke2fs.exe. Licensed under GPLv3+ with the Cygwin linking exception
+    (https://cygwin.com/licensing.html). Distributors must provide corresponding source code as required by the GPL.
+
+12. Persistence image templates (YUMI4Windows/tools/8gpersistence.zip, 16gpersistence.zip, 32gpersistence.zip)
+    Prebuilt empty ext filesystem images bundled for persistence creation.
+
+COMMERCIAL DISTRIBUTION & LICENSE COMPATIBILITY NOTE
+Before distributing compiled binaries commercially, verify license compatibility between YUMI Py (GPL-2.0) and
+bundled GPL-3.0 / LGPL-3.0 components (notably websockify under LGPL-3.0, wimlib, and Cygwin binaries), ensure
+corresponding source offers are satisfied, and obtain legal counsel sign-off as needed.
+
 All product and company names are trademarks of their owners. Their use here does not imply affiliation or endorsement.
 
 -------------------------------------------------------------------------------------------------------------------------------

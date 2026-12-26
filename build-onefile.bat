@@ -62,12 +62,15 @@ set "DIST_DIR=%SCRIPT_DIR%dist"
 set "OUTPUT_EXE=yumi_py-!APP_VER!.exe"
 set "OUTPUT_PATH=%DIST_DIR%\!OUTPUT_EXE!"
 
-:: -- Install/upgrade Nuitka silently ------------------------------------------
+:: -- Install/verify Nuitka and pinned runtime dependencies -------------------
 echo Installing/verifying Nuitka and build dependencies...
-%PY_CMD% -m pip install --quiet --upgrade nuitka ordered-set zstandard certifi pillow >nul 2>nul
-:: websockify + segno in one pip call (each pip call is a network round trip
-:: on every build). zstandard is already installed by the line above.
-%PY_CMD% -m pip install --quiet --upgrade --no-deps websockify segno >nul 2>nul
+%PY_CMD% -m pip install --quiet nuitka ordered-set >nul 2>nul
+if exist "%SCRIPT_DIR%requirements.txt" (
+    %PY_CMD% -m pip install --quiet -r "%SCRIPT_DIR%requirements.txt" >nul 2>nul
+) else (
+    %PY_CMD% -m pip install --quiet "Pillow>=10.0,<12.0" "certifi>=2024.0" "zstandard>=0.22,<1.0" >nul 2>nul
+    %PY_CMD% -m pip install --quiet --no-deps "websockify>=0.11,<1.0" "segno>=1.6,<2.0" >nul 2>nul
+)
 
 :: -- Check tkinter -------------------------------------------------------------
 %PY_CMD% -c "import tkinter" >nul 2>nul
@@ -176,8 +179,8 @@ echo Runtime DLL policy: !RUNTIME_DLL_FLAG!
     !RUNTIME_DLL_FLAG! ^
     --windows-product-name="YUMI" ^
     --windows-company-name="YUMI Project" ^
-    --windows-product-version="1.0.0.0" ^
-    --windows-file-version="1.0.0.0" ^
+    --windows-product-version="!APP_VER!.0" ^
+    --windows-file-version="!APP_VER!.0" ^
     --windows-file-description="YUMI Multiboot USB Creator" ^
     !ICON_FLAG! ^
     --output-dir="%DIST_DIR%" ^

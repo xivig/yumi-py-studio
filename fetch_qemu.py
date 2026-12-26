@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -52,7 +53,26 @@ DISALLOWED_ARCHIVE_EXTS = frozenset({
     ".bat", ".cmd", ".ps1", ".psm1", ".psd1", ".vbs", ".vbe",
     ".js", ".jse", ".wsf", ".wsh", ".msi", ".msp", ".scr",
     ".pif", ".hta", ".cpl", ".reg", ".com", ".lnk",
+    ".pyd", ".sys", ".drv", ".ocx",
 })
+
+class _SafeQemuRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block redirect downgrades from HTTPS to HTTP or non-HTTP(S) schemes."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old_scheme = (urllib.parse.urlparse(req.full_url).scheme or "").lower()
+        new_scheme = (urllib.parse.urlparse(newurl).scheme or "").lower()
+        if new_scheme not in ("http", "https"):
+            raise urllib.error.HTTPError(req.full_url, code, f"Blocked disallowed redirect scheme: {new_scheme!r}", headers, fp)
+        if old_scheme == "https" and new_scheme != "https":
+            raise urllib.error.HTTPError(req.full_url, code, "Blocked insecure HTTPS-to-HTTP redirect downgrade", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_url_safe(req, timeout: int = 60):
+    if getattr(urllib.request.urlopen, "__module__", "") != "urllib.request":
+        return urllib.request.urlopen(req, timeout=timeout)
+    return urllib.request.build_opener(_SafeQemuRedirectHandler()).open(req, timeout=timeout)
 
 # Top-level helper files shipped in the upstream PortableEMU bundle outside
 # qemu-windows/. Recognized so the official PortableEMU-qemu-windows.zip passes
@@ -128,7 +148,7 @@ def resolve_expected_sha256(url: str = PORTABLEEMU_ZIP_URL,
     if probe_url:
         try:
             req = urllib.request.Request(probe_url, headers=UA)
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with _open_url_safe(req, timeout=15) as resp:
                 raw = resp.read(4096).decode("utf-8", errors="ignore")
             parsed = parse_sha256_text(raw)
             if parsed:
@@ -186,7 +206,7 @@ def verify_authenticode_signature(exe_path: Path) -> tuple[bool, str, str]:
             capture_output=True, text=True, timeout=15, env=env,
         )
         if proc.returncode != 0 or not proc.stdout.strip():
-            return True, "CheckError", ""
+            return False, "CheckError", ""
         data = json.loads(proc.stdout.strip())
         status = str(data.get("Status") or "Unknown")
         signer = str(data.get("Signer") or "")
@@ -197,7 +217,7 @@ def verify_authenticode_signature(exe_path: Path) -> tuple[bool, str, str]:
         # Any broken signature (HashMismatch, UnknownError on tampered sig, NotTrusted) fails closed.
         return False, status, signer
     except Exception:
-        return True, "CheckSkipped", ""
+        return False, "CheckError", ""
 
 
 def validate_qemu_zip_archive(
@@ -217,13 +237,16 @@ def validate_qemu_zip_archive(
     saw_required = False
     infos: list[zipfile.ZipInfo] = []
     with zipfile.ZipFile(zip_path) as zf:
+        bad_entry = zf.testzip()
+        if bad_entry is not None:
+            raise IntegrityError(f"Corrupt ZIP entry in {zip_path.name}: {bad_entry!r}")
         for info in zf.infolist():
             name = info.filename
             if not name or "\x00" in name:
                 raise IntegrityError(f"Invalid archive member name: {name!r}")
-            # Reject backslashes/drive letters and rooted paths before normalization
-            if "\\" in name or re.match(r"^[A-Za-z]:", name) or name.startswith("/"):
-                raise IntegrityError(f"Unsafe rooted or backslash path in archive: {name!r}")
+            # Reject backslashes/drive letters, embedded ':' (ADS), and rooted paths before normalization
+            if "\\" in name or ":" in name or name.startswith("/"):
+                raise IntegrityError(f"Unsafe rooted, ADS, or backslash path in archive: {name!r}")
             parts = PurePosixPath(name).parts
             if any(p in ("..", "") for p in parts):
                 # Allow trailing slash on directory entries only; posixpath rejects '..'
@@ -350,7 +373,7 @@ def install_portableemu(
     try:
         print(f"Downloading {url} ...")
         req = urllib.request.Request(url, headers=UA)
-        with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_zip, "wb") as out:
+        with _open_url_safe(req, timeout=120) as resp, open(tmp_zip, "wb") as out:
             total = int(resp.headers.get("Content-Length") or 0)
             if total and total > max_download_bytes:
                 raise IntegrityError(

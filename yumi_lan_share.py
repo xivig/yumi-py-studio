@@ -130,8 +130,19 @@ DEFAULT_RATE_LIMIT_WINDOW = 60.0
 DEFAULT_RATE_LIMIT_MAX = 120
 DEFAULT_LAUNCH_RATE_LIMIT_MAX = 10
 DEFAULT_BOOTSTRAP_TTL_SECONDS = 120.0
-DEFAULT_WS_TOKEN_TTL_SECONDS = 300.0
+DEFAULT_WS_TOKEN_TTL_SECONDS = 60.0
 MAX_LAUNCH_BODY_BYTES = 16384
+
+
+def _redact_sensitive_text(text: str) -> str:
+    """Redact sensitive query parameters (ws_token, bootstrap, token) from log lines."""
+    import re as _re
+    return _re.sub(
+        r"([?&](?:ws_token|bootstrap|token)=)([^&\s\"']+)",
+        r"\1[REDACTED]",
+        str(text or ""),
+        flags=_re.IGNORECASE,
+    )
 
 
 def _compute_sha256(path: Path) -> str:
@@ -267,7 +278,10 @@ def make_fetch_novnc_job(base_dir: Path, download_to_file, DownloadError, Downlo
                     except ValueError:
                         raise RuntimeError(f"Unsafe zip entry path in noVNC archive: {info.filename!r}")
                 zf.extractall(extract_dir)
-            extracted = next(extract_dir.iterdir())  # github zip -> single top-level dir
+            top_entries = list(extract_dir.iterdir())
+            if len(top_entries) != 1 or not top_entries[0].is_dir():
+                raise RuntimeError("Unexpected noVNC archive layout (expected a single top-level directory)")
+            extracted = top_entries[0]
             if not (extracted / "vnc.html").is_file():
                 raise RuntimeError("Extracted noVNC root is missing vnc.html")
 
@@ -450,14 +464,59 @@ def _find_openssl_binary() -> Optional[str]:
     return None
 
 
+def _cert_is_valid(cert_path: Path, key_path: Path, openssl_bin: str, hosts: Sequence[str] = ()) -> bool:
+    """Return True if *cert_path* exists, is unexpired for >24h, and covers *hosts* when verifiable."""
+    if not (cert_path.is_file() and key_path.is_file()):
+        return False
+    try:
+        chk = subprocess.run(
+            [openssl_bin, "x509", "-in", str(cert_path), "-checkend", "86400", "-noout"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if chk.returncode != 0:
+            return False
+        if hosts:
+            txt = subprocess.run(
+                [openssl_bin, "x509", "-in", str(cert_path), "-text", "-noout"],
+                capture_output=True, text=True, timeout=10,
+            )
+            if txt.returncode == 0:
+                body = txt.stdout or ""
+                for h in hosts:
+                    if h and h not in body:
+                        return False
+    except Exception:
+        return True
+    return True
+
+
+def _restrict_key_permissions(key_path: Path) -> None:
+    """Restrict TLS private key read permissions on POSIX and Windows."""
+    try:
+        os.chmod(key_path, 0o600)
+    except OSError:
+        ignored()
+    if IS_WINDOWS:
+        try:
+            user = os.environ.get("USERNAME", "")
+            if user:
+                subprocess.run(
+                    ["icacls", str(key_path), "/inheritance:r", "/grant:r", f"{user}:(R,W)"],
+                    capture_output=True, timeout=10,
+                )
+        except Exception:
+            ignored()
+
+
 def ensure_local_tls_cert(cert_dir: Path, hosts: Sequence[str] = ("127.0.0.1", "localhost")) -> Optional[tuple[Path, Path]]:
     """Provision a local self-signed TLS certificate/key pair using OpenSSL when present."""
     cert_dir.mkdir(parents=True, exist_ok=True)
     cert_path = cert_dir / "lan_share.crt"
     key_path = cert_dir / "lan_share.key"
-    if cert_path.is_file() and key_path.is_file():
-        return cert_path, key_path
     openssl_bin = _find_openssl_binary()
+    if cert_path.is_file() and key_path.is_file():
+        if not openssl_bin or _cert_is_valid(cert_path, key_path, openssl_bin, hosts):
+            return cert_path, key_path
     if not openssl_bin:
         return None
     san_items = []
@@ -479,10 +538,7 @@ def ensure_local_tls_cert(cert_dir: Path, hosts: Sequence[str] = ("127.0.0.1", "
         try:
             proc = subprocess.run(cmd_base + extra, capture_output=True, text=True, timeout=15)
             if proc.returncode == 0 and cert_path.is_file() and key_path.is_file():
-                try:
-                    os.chmod(key_path, 0o600)
-                except OSError:
-                    ignored()
+                _restrict_key_permissions(key_path)
                 return cert_path, key_path
         except Exception:
             ignored()
@@ -605,6 +661,15 @@ class LanShareServer:
             self._session_token = secrets.token_urlsafe(24)
             self._auth_active = True
             self._bootstrap_tokens.clear()
+            for sess in self.sessions.values():
+                sess.ws_token = ""
+                sess.ws_active = False
+                sess.ws_client_ip = ""
+                if sess.proxy:
+                    try:
+                        sess.proxy.stop()
+                    except Exception:
+                        ignored()
             return self._session_token
 
     def verify_token(self, candidate: Optional[str]) -> bool:
@@ -633,17 +698,83 @@ class LanShareServer:
             return False
         return True
 
+    def _allowed_hostnames(self) -> set[str]:
+        allowed = {"127.0.0.1", "localhost", "::1"}
+        if not self.localhost_only:
+            lip = _lan_ip()
+            if lip:
+                allowed.add(lip.lower())
+        return allowed
+
+    def is_allowed_host_header(self, host_header: Optional[str]) -> bool:
+        """Validate the HTTP Host header against expected hostnames and port (DNS-rebinding defense)."""
+        if not host_header:
+            return True  # internal/minimal HTTP/1.0 callers may omit Host
+        raw = host_header.strip()
+        if not raw:
+            return False
+        parsed = urllib.parse.urlparse(f"http://{raw}")
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return False
+        try:
+            port = parsed.port
+        except ValueError:
+            return False
+        if port is not None and self.http_port and port != self.http_port:
+            return False
+        if host in self._allowed_hostnames():
+            return True
+        if not self.localhost_only and is_lan_client_ip(host, self.allowed_networks):
+            return True
+        return False
+
+    def is_allowed_origin_header(self, origin_header: Optional[str], host_header: Optional[str] = None) -> bool:
+        """Validate Origin against the server's expected scheme/host/port when present."""
+        if not origin_header:
+            return True
+        origin = origin_header.strip()
+        if origin.lower() == "null":
+            return False
+        parsed = urllib.parse.urlparse(origin)
+        expected_scheme = "https" if self.is_tls else "http"
+        if parsed.scheme.lower() != expected_scheme:
+            return False
+        o_host = (parsed.hostname or "").lower()
+        if not o_host:
+            return False
+        try:
+            o_port = parsed.port or (443 if expected_scheme == "https" else 80)
+        except ValueError:
+            return False
+        if self.http_port and o_port != self.http_port:
+            return False
+        if host_header:
+            hp = urllib.parse.urlparse(f"http://{host_header.strip()}")
+            h_host = (hp.hostname or "").lower()
+            if h_host and o_host != h_host:
+                return False
+        return o_host in self._allowed_hostnames() or (
+            not self.localhost_only and is_lan_client_ip(o_host, self.allowed_networks)
+        )
+
     def authorize_ws_upgrade(
         self,
         *,
         ws_token: Optional[str],
         auth_token: Optional[str],
         client_ip: str,
+        origin: Optional[str] = None,
+        host: Optional[str] = None,
     ) -> tuple[int, str, Optional[VmSession]]:
         if self._stopping.is_set() or not self._auth_active:
             return 503, "LAN Share server is shutting down", None
         if not is_lan_client_ip(client_ip, self.allowed_networks):
             return 403, "Access restricted to local network", None
+        if host and not self.is_allowed_host_header(host):
+            return 403, "Invalid Host header", None
+        if origin and not self.is_allowed_origin_header(origin, host):
+            return 403, "Cross-origin WebSocket upgrade rejected", None
         if not self.verify_token(auth_token):
             return 401, "Valid authenticated LAN Share session required for WebSocket", None
         if not ws_token:
@@ -744,12 +875,22 @@ class LanShareServer:
                 super().__init__(*a, directory=str(novnc_dir), **kw)
 
             def log_message(self, fmt, *args):
-                server.log("[http] " + fmt % args)
+                server.log("[http] " + _redact_sensitive_text(fmt % args))
+
+            def list_directory(self, path):
+                self._json(403, {"ok": False, "error": "Directory listing disabled"})
+                return None
 
             def end_headers(self):
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("X-Frame-Options", "SAMEORIGIN")
                 self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                    "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+                    "connect-src 'self' ws: wss:; frame-ancestors 'self'; base-uri 'self'",
+                )
                 if self._pending_cookie_header:
                     self.send_header("Set-Cookie", self._pending_cookie_header)
                     self.send_header("Cache-Control", "no-store")
@@ -792,6 +933,10 @@ class LanShareServer:
                     return False
                 if not is_lan_client_ip(client_ip, server.allowed_networks):
                     self._json(403, {"ok": False, "error": "Access restricted to local network"})
+                    return False
+                host_hdr = self.headers.get("Host")
+                if host_hdr and not server.is_allowed_host_header(host_hdr):
+                    self._json(403, {"ok": False, "error": "Invalid Host header"})
                     return False
                 eff_limit = server.rate_limit_max if limit is None else limit
                 ok_rate, retry_after = server._allow_rate(client_ip, bucket, eff_limit)
@@ -838,12 +983,13 @@ class LanShareServer:
                                 raise
                             time.sleep(0.05)
 
-                    # Reconstruct HTTP/1.1 WebSocket upgrade handshake for loopback websockify
-                    req_lines = [f"GET {self.path} HTTP/1.1"]
+                    # Reconstruct HTTP/1.1 WebSocket upgrade handshake for loopback websockify.
+                    # Strip ws_token query parameter and auth/origin headers before relaying.
+                    req_lines = ["GET /websockify HTTP/1.1"]
                     has_host = False
                     for hk, hv in self.headers.items():
                         low = hk.lower()
-                        if low in ("cookie", "x-yumi-token", "authorization"):
+                        if low in ("cookie", "x-yumi-token", "authorization", "x-yumi-ws-token", "origin"):
                             continue
                         if low == "host":
                             has_host = True
@@ -904,6 +1050,8 @@ class LanShareServer:
                         ws_token=ws_tok,
                         auth_token=auth_tok,
                         client_ip=self._client_ip(),
+                        origin=self.headers.get("Origin"),
+                        host=self.headers.get("Host"),
                     )
                     if st_code != 200 or session is None:
                         self._json(st_code, {"ok": False, "error": err_msg})
@@ -975,6 +1123,10 @@ class LanShareServer:
                 self._json(200, {"items": server.catalog()})
 
             def _api_launch_post(self):
+                origin = self.headers.get("Origin")
+                if origin and not server.is_allowed_origin_header(origin, self.headers.get("Host")):
+                    self._json(403, {"ok": False, "error": "Cross-origin launch request rejected"})
+                    return
                 try:
                     content_len = int(self.headers.get("Content-Length", "0") or "0")
                 except ValueError:
@@ -983,21 +1135,23 @@ class LanShareServer:
                 if content_len < 0 or content_len > MAX_LAUNCH_BODY_BYTES:
                     self._json(413, {"ok": False, "error": "Request body too large"})
                     return
-                key = ""
-                if content_len > 0:
-                    raw = self.rfile.read(content_len)
-                    try:
-                        payload = json.loads(raw.decode("utf-8"))
-                    except Exception:
-                        self._json(400, {"ok": False, "error": "Invalid JSON body"})
-                        return
-                    if not isinstance(payload, dict):
-                        self._json(400, {"ok": False, "error": "JSON object required"})
-                        return
-                    key = str(payload.get("key") or "")
-                else:
-                    qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-                    key = qs.get("key", [""])[0]
+                if content_len <= 0:
+                    self._json(400, {"ok": False, "error": "JSON request body required"})
+                    return
+                ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ctype and ctype != "application/json":
+                    self._json(415, {"ok": False, "error": "Content-Type must be application/json"})
+                    return
+                raw = self.rfile.read(content_len)
+                try:
+                    payload = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    self._json(400, {"ok": False, "error": "Invalid JSON body"})
+                    return
+                if not isinstance(payload, dict):
+                    self._json(400, {"ok": False, "error": "JSON object required"})
+                    return
+                key = str(payload.get("key") or "")
                 if not key:
                     self._json(400, {"ok": False, "error": "Missing catalog entry key"})
                     return
@@ -1010,8 +1164,11 @@ class LanShareServer:
                         "ws_token": ws_tok,
                         "ws_path": ws_path,
                     })
-                except Exception as exc:
+                except RuntimeError as exc:
                     self._json(400, {"ok": False, "error": str(exc)})
+                except Exception:
+                    server.log("[api] launch failed unexpectedly")
+                    self._json(500, {"ok": False, "error": "Internal launch error"})
 
         self._httpd = _ReusableThreadingTCPServer((self.bind_host, port), Handler)
         self._httpd.daemon_threads = True
@@ -1038,7 +1195,9 @@ class LanShareServer:
         threading.Thread(target=self._httpd.serve_forever, daemon=True).start()
         self._reaper_thread = threading.Thread(target=self._reap_loop, daemon=True)
         self._reaper_thread.start()
-        self.log(f"LAN Share launcher page: {self.lan_link()}")
+        scheme = "https" if self.is_tls else "http"
+        host = "127.0.0.1" if self.localhost_only else _lan_ip()
+        self.log(f"LAN Share launcher page: {scheme}://{host}:{self.http_port}/ (bootstrap token redacted)")
         return self.http_port
 
     def lan_link(self) -> str:
@@ -1175,7 +1334,7 @@ class LanShareServer:
                 self.log(f"Extracting casper kernel for {entry_key} (persistence boot)...")
                 extraction_q: "queue.Queue" = queue.Queue()
                 kern = self._extract_casper_kernel(Path(entry["path"]), extraction_q)
-                mode_args = list(base_suffix) + ["-cdrom", entry["path"]]
+                mode_args = list(base_suffix) + ["-cdrom", _drive_esc(entry["path"])]
                 if kern:
                     kernel, initrd = kern
                     tmp_dir = kernel.parent

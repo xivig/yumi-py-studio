@@ -1,5 +1,25 @@
 # YUMI Py changelog
 
+## 1.1.21
+- **Security Audit Hardening — Shell, `diskpart`, & Raw-Write Safety**:
+  - Replaced all 16 `json.dumps()` shell-quoting sites in `yumi_engine/jobs.py` and `yumi_engine/imaging.py` with `shlex.quote()` and eliminated raw label/device interpolations inside bash `echo` lines (including `{safe_label}` in `_linux_format_reserved_space_script`).
+  - Added `_safe_diskpart_label()` and `_safe_diskpart_fs()` allowlists across `run_wipe`, `_windows_format_reserved_space`, and `run_vhd_install`.
+  - Replaced lazy `umount -l` with bounded `umount` + live mount checks in Linux `run_wipe`/`run_prepare`, added explicit failure checks after `wipefs`/`parted`/`fdisk`/`mkfs`/`dd`, added same-device protection, and fixed Linux `run_clone_drive` `cap_bytes // 4 MiB` truncation using `iflag=count_bytes`.
+  - Added `_write_all()` in `_raw_block_copy()` to loop on short writes and fail closed on zero-byte writes.
+- **LAN Share Hardening (`yumi_lan_share.py`, `yumi/ui/tabs/lanshare_tab.py`)**:
+  - Eliminated silent HTTPS-to-HTTP downgrade when OpenSSL is absent (now prompts explicitly before starting plaintext HTTP).
+  - Added `Host` and `Origin` allowlist validation for HTTP, `POST /api/launch`, and WebSocket upgrades; stripped `Origin` and `?ws_token=` before relaying to loopback `websockify`.
+  - Redacted `ws_token`/`bootstrap`/`token` from HTTP logs and startup messages, reduced `DEFAULT_WS_TOKEN_TTL_SECONDS` to `60s`, invalidated active WS tokens/relays on `rotate_token()`, disabled directory listings (`403`), added `Content-Security-Policy`, enforced JSON `Content-Type` and body on `POST /api/launch`, added TLS cert expiry/SAN checks + Windows `icacls` key ACL hardening, and escaped commas on `-cdrom`.
+- **Download, Update, Archive & Disk-Guard Integrity**:
+  - Fixed the `yumiusb.com` substring bypass in `yumi/services/update_service.py`, added HTTPS redirect-downgrade/host-allowlist handlers across `update_service.py`, `fetch_qemu.py`, `fetch_ventoy.py`, and `download_to_file()`, bypassed `HTTP_PROXY` for loopback URLs, switched update hash comparison to `hmac.compare_digest()`, and retained Linux `.bak` backups on self-update.
+  - Added `zf.testzip()`, ADS (`:`), and `.pyd`/`.sys`/`.drv`/`.ocx` checks and fail-closed Authenticode error handling in `fetch_qemu.py`; added special-node/FIFO, ZIP-symlink, ADS, and uncompressed-size checks to `fetch_ventoy.py`; replaced unverified `urlretrieve` / blind `extractall()` in `run_vhd_install()` and Windows `run_prepare()`.
+  - Wrapped `_run_flash_image_linux()` and `run_vhd_install()` in `JobTracker`, avoided hardcoded `B:` / `Win11` label collision in `run_vhd_install()`, hardened `_run_restore_zip_backup()` with strict manifest/symlink/reserved-name/`relative_to()` checks (plus `hmac` import fix), failed closed on missing serial/size/bus/fstype/post-wipe layouts and aux partition append failures, removed `-E` from `sudo_script()`, separated sudo auth errors from script exit `1`, added 2 MiB audit-log rotation, PID+UUID state temp files, and eager `SetFilePointerEx` typing.
+- **CI/CD, Builds, Compliance & Tests**:
+  - Added Python `3.9` and `3.10` to `.github/workflows/ci.yml` and generated Python dependency SBOM JSON manifests in Windows/Linux build jobs.
+  - Pinned build installs in `build-onefile.bat` (`requirements.txt`) and `build-onefile.sh` (adding `zstandard`), fixed Windows executable version metadata (`!APP_VER!.0`), updated `YUMI-Copying.txt` and `THIRD_PARTY_NOTICES.txt` (adding `wimlib`, `cygwin1.dll`/`cyggcc_s-1.dll`, persistence image templates, and GPLv2/LGPLv3 commercial-distribution guidance), and added 13 regression tests in `tests/test_audit_remediations.py`.
+- **Updated Brand Icon & Windows ICO**:
+  - Regenerated `yumi_icon.png` (`64×64` RGBA), `docs/assets/icon.png` (`164×164` RGBA), and multi-size `yumi.ico` (`16`–`256` RGBA) from `xivig-yumi.png`.
+
 ## 1.1.20
 - **Expanded Auto Download & Install Catalog (108 Distributions)**:
   - Extended `iso_resolver.py` with `page_link`, `github_latest`, and `json_field` resolvers alongside improved `dirtree` path-prefix/breadcrumb safety, sidecar filtering, and `dir_pattern` subdirectory matching.

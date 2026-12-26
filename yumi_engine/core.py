@@ -879,7 +879,7 @@ def sudo_script(script: str, q: queue.Queue,
         if has_sudo:
             test = _run(["sudo", "-n", "true"], capture_output=True, timeout=3)
             if test.returncode == 0:
-                cmd = ["sudo", "-E", "bash", tmp]
+                cmd = ["sudo", "bash", tmp]
                 proc = _popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True, bufsize=1)
                 for line in proc.stdout:
@@ -911,8 +911,9 @@ def sudo_script(script: str, q: queue.Queue,
                 q.put({"type": "error", "text": "Password prompt cancelled."})
                 return 1
             # Feed password via stdin; sudo -S reads it, then runs the script.
+            # Avoid -E so untrusted caller environment variables never reach root.
             proc = _popen(
-                ["sudo", "-SE", "bash", tmp],
+                ["sudo", "-S", "bash", tmp],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, bufsize=1,
@@ -922,16 +923,24 @@ def sudo_script(script: str, q: queue.Queue,
                 proc.stdin.close()
             except BrokenPipeError:
                 pass
+            auth_failed = False
             for line in proc.stdout:
                 stripped = line.rstrip()
+                low_line = stripped.lower()
+                if any(tok in low_line for tok in (
+                    "sorry, try again",
+                    "incorrect password",
+                    "authentication failure",
+                    "3 incorrect password attempts",
+                )):
+                    auth_failed = True
                 # sudo echoes "[sudo] password for …" to stderr (merged here) -
                 # suppress that line so it doesn't appear in the log panel.
-                if stripped.lower().startswith("[sudo]"):
+                if low_line.startswith("[sudo]"):
                     continue
                 emit(stripped)
             proc.wait()
-            if proc.returncode == 1:
-                # sudo exits 1 for wrong password - give a clear message.
+            if proc.returncode != 0 and auth_failed:
                 q.put({"type": "error", "text": "Incorrect password - operation cancelled."})
             return proc.returncode
 

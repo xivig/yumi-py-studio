@@ -146,6 +146,8 @@ def _default_state_dir() -> Path:
 class AuditTrail:
     """Thread-safe append-only JSONL audit log for disk & download operations."""
 
+    MAX_LOG_BYTES = 2 * 1024 * 1024  # rotate at 2 MiB to prevent unbounded growth
+
     def __init__(self, path: Optional[Path] = None):
         self.path = path or (_default_state_dir() / "operation_audit.jsonl")
         self._lock = threading.Lock()
@@ -181,6 +183,9 @@ class AuditTrail:
         with self._lock:
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
+                if self.path.exists() and self.path.stat().st_size >= self.MAX_LOG_BYTES:
+                    rotated = self.path.with_suffix(".jsonl.1")
+                    os.replace(self.path, rotated)
                 with open(self.path, "a", encoding="utf-8") as f:
                     f.write(line)
             except OSError:
@@ -233,7 +238,7 @@ class JobStateStore:
 
     def _write_all(self, data: Dict[str, dict]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".json.tmp")
+        tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp, self.path)
 
@@ -468,7 +473,12 @@ def validate_partition_layout(
 
     if require_nonempty_partition and not any(_part_size(p) > 0 for p in parts):
         return False, "Post-format validation failed: all partitions report zero size."
-    if expected_fstype and actual_fstype:
+    if expected_fstype:
+        if not actual_fstype or not str(actual_fstype).strip():
+            return False, (
+                f"Post-format validation failed: expected filesystem {expected_fstype}, "
+                "but actual filesystem could not be read back."
+            )
         if expected_fstype.strip().lower() != actual_fstype.strip().lower():
             return False, (
                 f"Post-format validation failed: expected filesystem {expected_fstype}, "
